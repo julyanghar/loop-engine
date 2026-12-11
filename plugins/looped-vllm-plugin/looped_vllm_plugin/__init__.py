@@ -1,0 +1,47 @@
+"""vLLM general plugin: registers two looped language models that vLLM 0.34
+does not ship (Ouro was removed after 0.26; Huginn was never in vLLM).
+
+vLLM calls `register()` in every process (API server, engine core, workers)
+through the `vllm.general_plugins` entry point declared in pyproject.toml.
+"""
+
+
+def register():
+    from vllm import ModelRegistry
+
+    ModelRegistry.register_model(
+        "OuroForCausalLM", "looped_vllm_plugin.ouro:OuroForCausalLM"
+    )
+    # 11/29 第五猜想加：Ouro 的流水并行版本，用 hf_overrides={"architectures": ["OuroPPForCausalLM"]} 切换；不传就还是上面那个类
+    ModelRegistry.register_model(
+        "OuroPPForCausalLM", "looped_vllm_plugin.ouro_pp:OuroPPForCausalLM"
+    )
+    ModelRegistry.register_model(
+        "RavenForCausalLM", "looped_vllm_plugin.huginn:HuginnForCausalLM"
+    )
+    # 11/29 第五猜想加：两个 looped MoE 模型（模型目录的 config.json 里 architectures 直接写这两个名字，
+    # 见 ~/tmp/fifth-problem-check/moe/check/hf-moe-ouro-500b、hf-loopie-6b）
+    ModelRegistry.register_model(
+        "MoEOuroForCausalLM", "looped_vllm_plugin.moe_ouro:MoEOuroForCausalLM"
+    )
+    ModelRegistry.register_model(
+        "LoopieForCausalLM", "looped_vllm_plugin.loopie:LoopieForCausalLM"
+    )
+    # 11/29 晚 第五猜想补证实验 E3：环境变量 SCAN_NOOP_ALLREDUCE（1 / toggle）或 SCAN_EXPERT_COUNT=1 设了才装补丁，
+    # 把 TP 组的 all-reduce 换成空操作（只计时）、记每个专家收到的 token 数；都不设时什么都不做。说明见 noop_allreduce.py。
+    from .noop_allreduce import install
+
+    install()
+    # 11/29 夜 第五猜想补证实验 E12：环境变量 E12_EPLB_CTL=1 才装 MoE-Ouro 开 EPLB 校准用的钩子（定时重排、重排前后的记录、读负载的 RPC）；
+    # 不设时什么都不做。说明见 eplb_ctl.py。
+    from .eplb_ctl import install as install_eplb_ctl
+
+    install_eplb_ctl()
+    # 12/11 第五猜想“混合负载下固定 PP 对按轮 PP”：两个都要设环境变量才装，不设时什么都不做。
+    # OURO_PP_DEVICE_MAP：几个 PP 段放在同一张卡上（见 devmap.py）；LSP_FI_PLAN_FIX=1：PP 加 FlashInfer 的修复（见 fi_plan_fix.py）。
+    from .devmap import install as install_devmap
+
+    install_devmap()
+    from .fi_plan_fix import install as install_fi_plan_fix
+
+    install_fi_plan_fix()
