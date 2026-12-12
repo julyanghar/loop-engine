@@ -34,6 +34,8 @@ from vllm.sequence import IntermediateTensors
 
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
+from .ouro import LoopExitState
+
 
 class HuginnRMSNorm(nn.Module):
     """Same arithmetic as the HF RMSNorm: normalise in float32, cast back, scale."""
@@ -88,7 +90,13 @@ class HuginnAttention(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, use: int
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        use: int,
+        exit_state=None,
+        exit_slot: int = 0,
     ) -> torch.Tensor:
         q, k, v = self.Wqkv(x).chunk(3, dim=-1)
         q = q.unflatten(-1, (self.n_head, self.head_dim))
@@ -97,6 +105,15 @@ class HuginnAttention(nn.Module):
         k = (k + self.qk_bias[1]).to(k.dtype)
         q = apply_rope(q, cos, sin).flatten(-2)
         k = apply_rope(k, cos, sin).flatten(-2)
+        if exit_state is not None:
+            # A token that exited keeps writing the K/V of its exit round into
+            # the KV of every later round (see LoopExitState in ouro.py).
+            previous = exit_state.kv[exit_slot]
+            if previous is not None:
+                done = exit_state.done.unsqueeze(-1)
+                k = torch.where(done, previous[0], k)
+                v = torch.where(done, previous[1], v)
+            exit_state.kv[exit_slot] = (k, v)
         y = self.kv_attn[use](q, k, v)
         return self.proj(y)
 
@@ -122,8 +139,10 @@ class HuginnBlock(nn.Module):
         self.norm_3 = HuginnRMSNorm(config.n_embd, config.norm_eps)
         self.norm_4 = HuginnRMSNorm(config.n_embd, config.norm_eps)
 
-    def forward(self, x, cos, sin, use: int):
-        x = self.norm_2(self.attn(self.norm_1(x), cos, sin, use) + x)
+    def forward(self, x, cos, sin, use: int, exit_state=None, exit_slot: int = 0):
+        x = self.norm_2(
+            self.attn(self.norm_1(x), cos, sin, use, exit_state, exit_slot) + x
+        )
         x = self.norm_4(self.mlp(self.norm_3(x)) + x)
         return x
 
@@ -134,6 +153,7 @@ class HuginnBlock(nn.Module):
         "positions": -1,
         "intermediate_tensors": 0,
         "inputs_embeds": 0,
+        "loop_ctl": 0,
     }
 )
 class HuginnModel(nn.Module):
@@ -145,6 +165,10 @@ class HuginnModel(nn.Module):
 
         self.num_steps = int(config.mean_recurrence)
         self.init_scale = float(getattr(config, "init_scale", 1.0))
+        # hf_overrides {"loop_exit_delay": true}: an exit decision made after
+        # round d takes effect after round d + 1 (Loop-SGLang's default
+        # scheduling). Default: it takes effect in the same round.
+        self.exit_delay = bool(getattr(config, "loop_exit_delay", False))
         self.emb_scale = math.sqrt(config.n_embd)
         self.init_std = math.sqrt(2 / (5 * config.n_embd))
 
@@ -201,7 +225,8 @@ class HuginnModel(nn.Module):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        loop_ctl: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if inputs_embeds is None:
             inputs_embeds = self.embed_input_ids(input_ids)
         e = inputs_embeds * self.emb_scale
@@ -213,15 +238,60 @@ class HuginnModel(nn.Module):
             e = block(e, cos, sin, 0)
 
         x = self.initial_state(e)
-        for r in range(self.num_steps):
-            x = self.adapter(torch.cat([x, e], dim=-1))
-            for block in self.core_block:
-                x = block(x, cos, sin, r)
+        depth = None
+        if loop_ctl is None:
+            for r in range(self.num_steps):
+                x = self.adapter(torch.cat([x, e], dim=-1))
+                for block in self.core_block:
+                    x = block(x, cos, sin, r)
+        else:
+            x, depth = self.core_with_exit(x, e, cos, sin, loop_ctl)
         x = self.ln_f(x)
 
         for block in self.coda:
             x = block(x, cos, sin, 0)
-        return self.ln_f(x)
+        x = self.ln_f(x)
+        return x if depth is None else (x, depth)
+
+    def core_with_exit(self, x, e, cos, sin, loop_ctl):
+        """Run all rounds for every token, but take each token's state from the
+        round where it exits, and store that round's K/V for the later rounds.
+        A token exits after round d (1-based) if d >= max_loops, or if
+        d >= min_loops and the relative change of its state in round d,
+        ||x_d - x_(d-1)|| / ||x_d||, is below its exit_threshold (the rule of
+        Loop-SGLang; x_0 is the initial state). No compute is saved here.
+        Returns the selected states and each token's exit depth.
+        """
+        threshold, min_loops, max_loops = loop_ctl.unbind(-1)
+        num_tokens = x.shape[0]
+        done = torch.zeros(num_tokens, dtype=torch.bool, device=x.device)
+        pending = torch.zeros(num_tokens, dtype=torch.bool, device=x.device)
+        depth = torch.zeros_like(threshold)
+        output = torch.zeros_like(x)
+        exit_state = LoopExitState(done, len(self.core_block))
+
+        for r in range(self.num_steps):
+            previous = x
+            x = self.adapter(torch.cat([x, e], dim=-1))
+            for j, block in enumerate(self.core_block):
+                x = block(x, cos, sin, r, exit_state, j)
+            current = x.float()
+            change = (current - previous.float()).norm(dim=-1) / current.norm(
+                dim=-1
+            ).clamp_min(1e-9)
+            loops_done = r + 1
+            reached = (change < threshold) & (min_loops <= loops_done)
+            if self.exit_delay:
+                by_gate = pending
+                pending = reached
+            else:
+                by_gate = reached
+            exit_now = ~done & ((max_loops <= loops_done) | by_gate)
+            output = torch.where(exit_now.unsqueeze(-1), x, output)
+            depth = torch.where(exit_now, float(loops_done), depth)
+            done = done | exit_now
+            exit_state.done = done
+        return output, depth
 
 
 class HuginnForCausalLM(nn.Module):
@@ -234,6 +304,29 @@ class HuginnForCausalLM(nn.Module):
         # separately (they are tied in HF); both are loaded as stored.
         self.lm_head = nn.Linear(config.n_embd, config.padded_vocab_size, bias=False)
 
+        # Loop control (per-token early exit, per-request round limits) is off
+        # unless the engine is started with hf_overrides {"loop_control": true}.
+        self.loop_control = bool(getattr(config, "loop_control", False))
+        self.loop_count = self.transformer.num_steps
+        # For LoopedModelState: a relative change is never below -1; a request
+        # without settings does not exit early.
+        self.loop_exit_spec = {
+            "no_exit": -1.0,
+            "default_threshold": -1.0,
+            "default_min_loops": 1,
+            "threshold_range": (0.0, float("inf")),
+        }
+        self.last_exit_depth: torch.Tensor | None = None
+
+    def get_model_state_cls(self):
+        if self.loop_control:
+            from .loop_state import LoopedModelState
+
+            return LoopedModelState
+        from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+        return DefaultModelState
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.transformer.embed_input_ids(input_ids)
 
@@ -243,8 +336,14 @@ class HuginnForCausalLM(nn.Module):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        loop_ctl: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self.transformer(input_ids, positions, intermediate_tensors, inputs_embeds)
+        if loop_ctl is None:
+            return self.transformer(input_ids, positions, intermediate_tensors, inputs_embeds)
+        hidden_states, self.last_exit_depth = self.transformer(
+            input_ids, positions, intermediate_tensors, inputs_embeds, loop_ctl
+        )
+        return hidden_states
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.lm_head(hidden_states)

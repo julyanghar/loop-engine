@@ -42,6 +42,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
+    ReplicatedLinear,
     RowParallelLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -66,6 +67,21 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
 )
+
+
+class LoopExitState:
+    """Per-step early-exit state, only used when loop control is on.
+
+    done[t]: token t has already exited in an earlier loop of this step.
+    kv[l]:   the K and V that layer l wrote for each token in the previous loop.
+    A token that has exited keeps writing the K/V of its exit loop into the KV
+    of every later loop ("last_exited" layout: a loop a token skipped reads the
+    KV of the last loop it ran).
+    """
+
+    def __init__(self, done: torch.Tensor, num_layers: int) -> None:
+        self.done = done
+        self.kv: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * num_layers
 
 
 class OuroMLP(nn.Module):
@@ -140,6 +156,7 @@ class OuroAttention(nn.Module):
         self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = self.head_dim**-0.5
         self.dual_chunk_attention_config = dual_chunk_attention_config
+        self.layer_idx = extract_layer_index(prefix)
 
         # Get total_ut_steps from config, default to 4 if not specified
         total_ut_steps = getattr(config, "total_ut_steps", 4)
@@ -169,8 +186,16 @@ class OuroAttention(nn.Module):
             max_position=max_position,
             rope_parameters=config.rope_parameters,
         )
+        # KV layout, set with hf_overrides {"loop_kv_layout": ...}:
+        #   "per_loop" (default): every loop has its own KV for each layer.
+        #   "shared": all loops read and overwrite one KV per layer, so a token
+        #             attends to the KV of the last loop each earlier token ran.
+        kv_layout = getattr(config, "loop_kv_layout", "per_loop")
+        if kv_layout not in ("per_loop", "shared"):
+            raise ValueError(f"loop_kv_layout must be per_loop or shared, got {kv_layout!r}")
+        self.shared_kv = kv_layout == "shared"
         self.attn = nn.ModuleList()
-        for ut_step in range(total_ut_steps):
+        for ut_step in range(1 if self.shared_kv else total_ut_steps):
             base_layer_idx = extract_layer_index(prefix)
             unique_layer_idx = ut_step * total_layers + base_layer_idx
 
@@ -202,11 +227,19 @@ class OuroAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         current_ut: int,
+        exit_state: LoopExitState | None = None,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q, k = self.rotary_emb(positions, q, k)
-        attn_output = self.attn[current_ut](q, k, v)
+        if exit_state is not None:
+            previous = exit_state.kv[self.layer_idx]
+            if previous is not None:
+                done = exit_state.done.unsqueeze(-1)
+                k = torch.where(done, previous[0], k)
+                v = torch.where(done, previous[1], v)
+            exit_state.kv[self.layer_idx] = (k, v)
+        attn_output = self.attn[0 if self.shared_kv else current_ut](q, k, v)
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -270,6 +303,7 @@ class OuroDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         current_ut: int,
         residual: torch.Tensor | None = None,
+        exit_state: LoopExitState | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
             residual = hidden_states
@@ -277,7 +311,10 @@ class OuroDecoderLayer(nn.Module):
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
         hidden_states = self.self_attn(
-            positions=positions, hidden_states=hidden_states, current_ut=current_ut
+            positions=positions,
+            hidden_states=hidden_states,
+            current_ut=current_ut,
+            exit_state=exit_state,
         )
         hidden_states = self.input_layernorm_2(hidden_states)
 
@@ -294,6 +331,7 @@ class OuroDecoderLayer(nn.Module):
         "positions": -1,
         "intermediate_tensors": 0,
         "inputs_embeds": 0,
+        "loop_ctl": 0,
     }
 )
 class OuroModel(nn.Module):
@@ -352,7 +390,27 @@ class OuroModel(nn.Module):
             ["hidden_states", "residual"], config.hidden_size
         )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.early_exit_gate = RowParallelLinear(config.hidden_size, 1, bias=True)
+        # The gate reads the full hidden state, which every TP rank holds, so
+        # its weight is replicated on every rank (a row-parallel layer would
+        # expect an input already split across ranks).
+        self.early_exit_gate = ReplicatedLinear(config.hidden_size, 1, bias=True)
+        # "early_exit": Ouro's own gate. Its score after loop d decides about
+        #               exiting at loop d.
+        # "lookahead":  the gate trained for the CDB paper (in the Loop-SGLang
+        #               forks of the checkpoints, as model.lookahead_exit_gate).
+        #               Its score after loop d decides about exiting at loop
+        #               d + 1, so the decision is known one loop early. The
+        #               weights are loaded in place of the original gate.
+        self.exit_gate_type = getattr(config, "exit_gate_type", "early_exit")
+        if self.exit_gate_type not in ("early_exit", "lookahead"):
+            raise ValueError("exit_gate_type must be early_exit or lookahead")
+        # hf_overrides {"loop_exit_delay": true}: with the original gate, a
+        # decision made after loop d takes effect after loop d + 1 (vllm-rlt's
+        # "ouro_delayed" mode; Loop-SGLang's default scheduling with the
+        # original gate). The token runs one more loop than the gate asked for.
+        self.exit_delay = bool(getattr(config, "loop_exit_delay", False))
+        if self.exit_delay and self.exit_gate_type == "lookahead":
+            raise ValueError("loop_exit_delay is for the early_exit gate only")
 
         self.total_ut_steps = getattr(self.config, "total_ut_steps", 4)
 
@@ -365,11 +423,15 @@ class OuroModel(nn.Module):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+        loop_ctl: torch.Tensor | None = None,
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, torch.Tensor]:
         if inputs_embeds is not None:
             hidden_states = inputs_embeds
         else:
             hidden_states = self.embed_input_ids(input_ids)
+
+        if loop_ctl is not None:
+            return self.forward_with_exit(positions, hidden_states, loop_ctl)
 
         for current_ut in range(self.total_ut_steps):
             residual = None
@@ -379,6 +441,57 @@ class OuroModel(nn.Module):
                 )
             hidden_states, _ = self.norm(hidden_states, residual)
         return hidden_states
+
+    def forward_with_exit(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        loop_ctl: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """All loops are still computed for every token (no compute is saved
+        here). What changes is which loop's hidden state becomes the output of
+        each token, and which K/V the later loops store for it. The rule is in
+        loop_state.py. Returns the output hidden states and each token's exit
+        depth.
+        """
+        threshold, min_loops, max_loops = loop_ctl.unbind(-1)
+        num_tokens = hidden_states.shape[0]
+        done = torch.zeros(num_tokens, dtype=torch.bool, device=hidden_states.device)
+        # Lookahead gate or delayed exit: an exit was asked for at the next loop.
+        pending = torch.zeros(num_tokens, dtype=torch.bool, device=hidden_states.device)
+        lookahead = self.exit_gate_type == "lookahead"
+        remaining = torch.ones_like(threshold)
+        depth = torch.zeros_like(threshold)
+        output = torch.zeros_like(hidden_states)
+        exit_state = LoopExitState(done, len(self.layers))
+
+        for current_ut in range(self.total_ut_steps):
+            residual = None
+            for layer in self.layers[self.start_layer : self.end_layer]:
+                hidden_states, residual = layer(
+                    positions, hidden_states, current_ut, residual, exit_state
+                )
+            hidden_states, _ = self.norm(hidden_states, residual)
+
+            gate, _ = self.early_exit_gate(hidden_states)
+            remaining = remaining * (1.0 - torch.sigmoid(gate.squeeze(-1).float()))
+            loops_done = current_ut + 1
+            reached = (threshold < 1.0) & (1.0 - remaining >= threshold)
+            if lookahead:
+                by_gate = pending
+                pending = reached & (min_loops <= loops_done + 1)
+            elif self.exit_delay:
+                by_gate = pending
+                pending = reached & (min_loops <= loops_done)
+            else:
+                by_gate = reached & (min_loops <= loops_done)
+            exit_now = ~done & ((max_loops <= loops_done) | by_gate)
+            output = torch.where(exit_now.unsqueeze(-1), hidden_states, output)
+            depth = torch.where(exit_now, float(loops_done), depth)
+            done = done | exit_now
+            exit_state.done = done
+
+        return output, depth
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         stacked_params_mapping = [
@@ -393,6 +506,15 @@ class OuroModel(nn.Module):
         loaded_params: set[str] = set()
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
+                continue
+            # Gates that only the Loop-SGLang forks of the checkpoints carry.
+            if "preloop_exit_gate" in name:
+                continue
+            if "lookahead_exit_gate" in name:
+                if self.exit_gate_type != "lookahead":
+                    continue
+                name = name.replace("lookahead_exit_gate", "early_exit_gate")
+            elif "early_exit_gate" in name and self.exit_gate_type == "lookahead":
                 continue
             if self.quant_config is not None and (
                 scale_name := self.quant_config.get_cache_scale(name)
@@ -481,6 +603,31 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
             self.model.make_empty_intermediate_tensors
         )
 
+        # Loop control (per-token early exit, per-request loop limits) is off
+        # unless the engine is started with hf_overrides {"loop_control": true}.
+        self.loop_control = bool(getattr(config, "loop_control", False))
+        self.loop_count = self.model.total_ut_steps
+        # For LoopedModelState: the gate can never reach a threshold of 2; a
+        # request without settings uses threshold 1.0 (no early exit) and at
+        # least 2 loops, as in vllm-rlt.
+        self.loop_exit_spec = {
+            "no_exit": 2.0,
+            "default_threshold": 1.0,
+            "default_min_loops": 2,
+            "threshold_range": (0.0, 1.0),
+        }
+        # Exit depth of every token of the last step; read by LoopedModelState.
+        self.last_exit_depth: torch.Tensor | None = None
+
+    def get_model_state_cls(self):
+        if self.loop_control:
+            from .loop_state import LoopedModelState
+
+            return LoopedModelState
+        from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+        return DefaultModelState
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
@@ -490,9 +637,12 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        loop_ctl: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
-        hidden_states = self.model(
-            input_ids, positions, intermediate_tensors, inputs_embeds
+        if loop_ctl is None:
+            return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+        hidden_states, self.last_exit_depth = self.model(
+            input_ids, positions, intermediate_tensors, inputs_embeds, loop_ctl
         )
         return hidden_states
 

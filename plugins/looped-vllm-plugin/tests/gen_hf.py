@@ -1,7 +1,8 @@
 """Reference greedy generation with the official HF implementation (lmcache env).
 One prompt at a time, prefill then token-by-token decode with the KV cache.
 Huginn is run with init_scale=0 (all-zero initial state) so that it is deterministic.
-usage: python gen_hf.py <ouro|huginn> <prompts.json> <out.json> <dtype>"""
+usage: python gen_hf.py <ouro|huginn> <prompts.json> <out.json> <dtype> [config_overrides_json]
+config_overrides_json is passed to from_pretrained, e.g. '{"total_ut_steps": 2}' loads Ouro with two loops."""
 import json
 import sys
 
@@ -13,10 +14,11 @@ MODEL = {
     "huginn": "/data/yilin/huggingface/local-models/huginn-0125",
 }
 name, prompts_json, out_path, dtype = sys.argv[1:5]
+overrides = json.loads(sys.argv[5]) if len(sys.argv) > 5 else {}
 dev = "cuda"
 model = (
     AutoModelForCausalLM.from_pretrained(
-        MODEL[name], dtype=getattr(torch, dtype), trust_remote_code=True
+        MODEL[name], dtype=getattr(torch, dtype), trust_remote_code=True, **overrides
     )
     .to(dev)
     .eval()
