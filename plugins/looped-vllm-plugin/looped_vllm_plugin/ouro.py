@@ -681,6 +681,9 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
         # one-token requests run every loop as a CUDA graph (see
         # LoopedModelState.run_graph_step and loop_graph_run below).
         self.loop_graphs = bool(getattr(config, "loop_graphs", False))
+        # hf_overrides {"loop_wavefront": true}: wavefront chunked prefill (see
+        # LoopedModelState.run_wavefront_step).
+        self.loop_wavefront = bool(getattr(config, "loop_wavefront", False))
         # "per_loop", "shared" or "folded" (see OuroAttention).
         self.loop_kv_layout = getattr(config, "loop_kv_layout", "per_loop")
         if self.loop_kv_layout == "folded" and not self.loop_compact:
@@ -707,6 +710,18 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
             "pending": torch.zeros(num_rows, dtype=torch.bool, device=device),
             "depth": torch.zeros(num_rows, dtype=torch.float32, device=device),  # loops done so far
         }
+
+    def loop_graph_begin(self, state, rows, hidden: torch.Tensor) -> None:
+        """The given buffer rows (a slice or an index tensor) start a new token
+        from its embedding."""
+        state["hidden"][rows] = hidden
+        state["remaining"][rows] = 1.0
+        state["pending"][rows] = False
+        state["depth"][rows] = 0.0
+
+    def loop_graph_output(self, state, rows) -> torch.Tensor:
+        """The hidden state the LM head reads, for the given buffer rows."""
+        return state["hidden"][rows]
 
     def loop_graph_kv(self):
         """[layer][loop] -> the Attention module holding that loop's KV of the
@@ -797,20 +812,54 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
         step ends when its last token has exited.
         """
         model = self.model
+        wanted = None  # rows to compute; None: all
+        if input_ids is not None and self.loop_state.spec_drafts:
+            # vLLM fills the rows of proposals it has none for with -1; whatever
+            # they compute is rejected, but the id must be a valid one.
+            input_ids = input_ids.clamp(min=0)
         hidden = inputs_embeds if inputs_embeds is not None else model.embed_input_ids(input_ids)
         num_tokens = hidden.shape[0]
-        if self.loop_state.graph_step_ok(num_tokens):
+        if self.loop_state.wavefront and self.loop_state.step_has_prompt():
+            # Wavefront chunked prefill: a step with a prompt chunk in it.
+            output, self.last_exit_depth, self.last_loop_rows, graph_calls = self.loop_state.run_wavefront_step(
+                hidden, positions, loop_ctl
+            )
+            self.loop_state.log_loop_rows(self.last_loop_rows, graph_calls=graph_calls)
+            return output
+        if self.loop_state.spec_pipeline or self.loop_state.spec_refill:
+            if self.loop_state.graph_step_ok(num_tokens):
+                if self.loop_state.spec_refill:
+                    output, self.last_exit_depth, self.last_loop_rows = self.loop_state.run_refill_step(
+                        positions, loop_ctl
+                    )
+                    self.loop_state.log_loop_rows(self.last_loop_rows, on_graphs=True)
+                    return output
+                output, self.last_exit_depth, self.last_loop_rows, substeps = self.loop_state.run_pipeline_step(
+                    input_ids, positions
+                )
+                self.loop_state.log_loop_rows(self.last_loop_rows, on_graphs=True, substeps=substeps)
+                return output
+            # A step with a prompt chunk in it runs below, without the rows vLLM
+            # added for proposals: their positions belong to the tokens in flight.
+            wanted = self.loop_state.pipeline_mask_rows()
+        elif self.loop_state.graph_step_ok(num_tokens):
+            # Self-speculation: rows whose token was proposed by the draft
+            # passes continue from the state those passes reached.
+            kept = self.loop_state.spec_lookup(input_ids, positions)
 
             def fill_state(state, n):
-                state["hidden"][:n] = hidden
-                state["remaining"][:n] = 1.0
-                state["pending"][:n] = False
-                state["depth"][:n] = 0.0
+                self.loop_graph_begin(state, slice(0, n), hidden)
+                if kept is not None:
+                    rows, slot, passes, _ = kept
+                    for name, buffer in state.items():
+                        buffer[rows] = self.loop_state.spec_state[name][slot, passes]
 
+            start = None if kept is None else kept[3] * self.loop_state.spec_loops
             output, self.last_exit_depth, self.last_loop_rows = self.loop_state.run_graph_step(
-                positions, loop_ctl, fill_state, lambda state, rows: state["hidden"][rows]
+                positions, loop_ctl, fill_state, self.loop_graph_output, start
             )
-            self.loop_state.log_loop_rows(self.last_loop_rows, on_graphs=True)
+            kept_rows = 0 if kept is None else int(kept[3].sum())
+            self.loop_state.log_loop_rows(self.last_loop_rows, on_graphs=True, kept_rows=kept_rows)
             return output
 
         threshold, min_loops, max_loops = loop_ctl.unbind(-1)
@@ -826,11 +875,13 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
         depth = torch.zeros_like(threshold)
         output = torch.zeros_like(hidden)
         self.last_loop_rows = []
+        if wanted is not None:
+            active, hidden = wanted, hidden[wanted]
 
         context = get_forward_context()
         full_metadata, full_slots = context.attn_metadata, context.slot_mapping
         try:
-            for current_ut in range(total_loops):
+            for current_ut in range(total_loops if active.numel() else 0):
                 self.last_loop_rows.append(int(active.numel()))
                 if folded_kv and full_metadata is not None:
                     # The loop is an offset in the block tables: new metadata for every loop.

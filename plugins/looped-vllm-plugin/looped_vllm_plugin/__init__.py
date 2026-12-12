@@ -45,6 +45,10 @@ def register():
     from .fi_plan_fix import install as install_fi_plan_fix
 
     install_fi_plan_fix()
+    # Self-speculation for looped models: speculative_config {"method": "loop_self", ...} (see self_spec.py).
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import register_speculative_method
+
+    register_speculative_method("loop_self", "looped_vllm_plugin.self_spec.LoopSelfSpeculatorConfig")
     # LOOPED_DBO_PROBE=1: print which steps vLLM 0.35.0's dual batch overlap really split (see dbo_probe.py).
     from .dbo_probe import install as install_dbo_probe
 

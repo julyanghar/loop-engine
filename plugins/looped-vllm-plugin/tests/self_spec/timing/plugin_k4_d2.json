@@ -1,0 +1,1 @@
+{"source_log": "bench_v8_spec_k4_d2", "dtype": "bfloat16", "rows": [{"batch": 1, "seconds": 2.6166594848036766, "ms_per_step": 10.221326112514362}, {"batch": 8, "seconds": 3.733075898140669, "ms_per_step": 14.582327727111988}, {"batch": 32, "seconds": 5.192480828613043, "ms_per_step": 20.2831282367697}]}

@@ -1,0 +1,1 @@
+{"impl": "vllm-rlt", "dtype": "bfloat16", "rows": [{"chunk": 64, "prompts": 4, "prompt_tokens": 2048, "wavefront": true, "seconds": 1.0398886539041996, "seconds_runs": [1.094150871038437, 1.0398886539041996, 1.0346124321222305], "first_tokens": [18809, 260, 253, 384]}]}

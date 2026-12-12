@@ -6,6 +6,8 @@ options_json keys (all optional):
   mode            "no_refill" (default) or "refill": vllm-rlt's two ways of batching by loop
   exit_threshold, min_loops, max_loops   as in gen_rlt.py
   cuda_graphs     default true: static buffers, rows padded to a power of two, CUDA graphs
+  speculative     {"num_speculative_tokens": 4, "draft_loops": 2}: self-speculation (block mode,
+                  or "mode": "pipeline"; vllm-rlt requires refill scheduling and fixed loops for it)
   max_graphs      how many batch shapes vllm-rlt may keep a CUDA graph for. Default: its own
                   default (16); shapes that arrive after the cache is full run without a graph
 Engine settings otherwise follow what we used for vllm-rlt before (problem-check/rlt_scan.py):
@@ -15,7 +17,7 @@ import json
 import sys
 import time
 
-from vllm_rlt import CacheConfig, ExecutionConfig, ExitConfig, LLM, SamplingParams, SchedulerConfig
+from vllm_rlt import CacheConfig, ExecutionConfig, ExitConfig, LLM, SamplingParams, SchedulerConfig, SpeculativeConfig
 
 if __name__ == "__main__":
     model_dir, prompts_json, out, dtype = sys.argv[1:5]
@@ -38,6 +40,14 @@ if __name__ == "__main__":
             **({"cuda_graph_max_graphs": opt["max_graphs"]} if "max_graphs" in opt else {}),
         ),
         exit_config=ExitConfig(mode="ouro"),
+        speculative_config=SpeculativeConfig(
+            num_speculative_tokens=opt["speculative"]["num_speculative_tokens"],
+            draft_loops=opt["speculative"].get("draft_loops", 2),
+            target_loops=4,
+            mode=opt["speculative"].get("mode", "block"),
+        )
+        if "speculative" in opt
+        else None,
     )
     sp = SamplingParams(
         max_tokens=max_tokens,

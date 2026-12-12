@@ -15,16 +15,26 @@ options_json keys (all optional):
   exit_mode       "ouro" (default) or "ouro_delayed": the gate's decision takes effect one loop later
   trace_from      a result file: replay the exit depths recorded there for each prompt
                   (vllm-rlt's "trace" exit mode) instead of using the gate
+  prefill_chunk_size, wavefront
+                  prompt chunk size (default 2048), and true for vllm-rlt's wavefront chunked
+                  prefill (WCPB): chunks at different loops share a call
   logprobs        true: also save the top-5 log-probabilities of every generated token.
                   vllm-rlt does not return them, so this runs its engine in this process
                   and records the output of the model's LM head.
+  speculative     {"num_speculative_tokens": 4, "draft_loops": 2}: self-speculation
+                  (vllm-rlt's SpeculativeConfig, block mode; add "mode": "pipeline" for its
+                  pipeline mode). Also saves "tokens_per_step": how many tokens every engine
+                  step committed for the prompt (1 for the step that ends the prompt, then
+                  accepted proposals + 1 per round), "steps_per_commit": how many engine steps
+                  it took to get from one commit to the next, and the engine's own counters
+                  (rounds, drafted, accepted, committed, verified rows).
 Output: token ids and the exit depth (number of loops) of every generated token.
 """
 import json
 import sys
 
 import torch
-from vllm_rlt.config import CacheConfig, ExitConfig, SchedulerConfig
+from vllm_rlt.config import CacheConfig, ExitConfig, SchedulerConfig, SpeculativeConfig
 from vllm_rlt.engine.stage_engine import StageEngine
 from vllm_rlt.entrypoints.llm import LLM
 from vllm_rlt.models import AutoModelForCausalLM, prepare_model
@@ -45,7 +55,12 @@ if __name__ == "__main__":
     engine_options = dict(
         attention_backend=opt.get("backend", "torch"),
         cache_config=CacheConfig(layout=opt.get("layout", "last_exited"), gpu_memory_utilization=0.5),
-        scheduler_config=SchedulerConfig(max_num_seqs=8, max_num_batched_tokens=2048, prefill_chunk_size=2048),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=8,
+            max_num_batched_tokens=2048,
+            prefill_chunk_size=opt.get("prefill_chunk_size", 2048),
+            wavefront_chunked_prefill=opt.get("wavefront", False),
+        ),
         exit_config=exit_config,
     )
     sp = SamplingParams(
@@ -57,7 +72,48 @@ if __name__ == "__main__":
         max_loops=opt.get("max_loops"),
     )
     res = []
-    if opt.get("logprobs"):
+    if "speculative" in opt:
+        spec = opt["speculative"]
+        source, revision, model_config = prepare_model(model_dir, revision=None)
+        model = AutoModelForCausalLM.from_pretrained(
+            source, revision=revision, device="cuda", dtype=getattr(torch, dtype), model_config=model_config
+        )
+        engine = StageEngine(
+            model,
+            **engine_options,
+            speculative_config=SpeculativeConfig(
+                num_speculative_tokens=spec["num_speculative_tokens"],
+                draft_loops=spec.get("draft_loops", 2),
+                target_loops=model.config.total_ut_steps,
+                mode=spec.get("mode", "block"),
+            ),
+        )
+        stats = engine.speculative_runner.stats
+        for i, p in enumerate(prompt_ids):
+            before = dict(vars(stats))
+            engine.add_request(str(i), list(p), sp)
+            o, committed, tokens_per_step, steps_per_commit, waited = None, 0, [], [], 0
+            while engine.has_unfinished_requests():
+                waited += 1
+                for step_output in engine.step():
+                    if len(step_output.token_ids) > committed:
+                        tokens_per_step.append(len(step_output.token_ids) - committed)
+                        steps_per_commit.append(waited)
+                        committed, waited = len(step_output.token_ids), 0
+                    if step_output.finished:
+                        o = step_output
+            res.append(
+                {
+                    "token_ids": list(o.token_ids),
+                    "exit_depths": list(o.exit_depths),
+                    "tokens_per_step": tokens_per_step,
+                    "steps_per_commit": steps_per_commit,
+                    "engine_counters": {k: v - before[k] for k, v in vars(stats).items()},
+                }
+            )
+            print(len(p), o.token_ids[:8], tokens_per_step[:16], res[-1]["engine_counters"], flush=True)
+        engine.close()
+    elif opt.get("logprobs"):
         source, revision, model_config = prepare_model(model_dir, revision=None)
         model = AutoModelForCausalLM.from_pretrained(
             source, revision=revision, device="cuda", dtype=getattr(torch, dtype), model_config=model_config

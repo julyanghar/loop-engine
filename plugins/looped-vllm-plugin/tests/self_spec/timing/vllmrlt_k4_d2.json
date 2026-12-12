@@ -1,0 +1,1 @@
+{"source_log": "benchrlt_v7_spec_k4_d2", "dtype": "bfloat16", "rows": [{"batch": 1, "seconds": 3.3147476129233837, "ms_per_step": 12.948232862981968, "mean_exit_depth": 4.0}, {"batch": 8, "seconds": 6.328695822507143, "ms_per_step": 24.721468056668527, "mean_exit_depth": 4.0}, {"batch": 32, "seconds": 7.293484847992659, "ms_per_step": 28.490175187471323, "mean_exit_depth": 4.0}]}

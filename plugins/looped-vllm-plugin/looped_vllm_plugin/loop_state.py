@@ -41,7 +41,10 @@ id and the token's exit depth. Needs `enforce_eager` (with CUDA graphs the Pytho
 code that records the depths does not run on every step). With per-loop execution
 (`loop_compact`) it also gets one line per step, {"loop_rows": [...], "on_graphs": ...}:
 how many tokens were computed in each loop of that step, and whether the step ran
-on the per-loop CUDA graphs.
+on the per-loop CUDA graphs. With self-speculation the line also has "kept_rows"
+(rows that continued from a state kept by the draft passes), every sampled token's
+line has the number of its step, and every round of draft passes writes a line
+{"draft_rows": [...]} with the rows of each of its loops.
 
 Per-loop execution (hf_overrides {"loop_compact": true}, see
 OuroForCausalLM.forward_compact) asks this class, through `loop_attn`, for the
@@ -51,10 +54,31 @@ Folded KV layout (hf_overrides {"loop_kv_layout": "folded"}, see FoldedAttention
 in ouro.py): one KV module per layer holds all loops, and the loop is an offset
 in the block ids. `fold_tables` and `fold_slots` apply the offset.
 
+Self-speculation (speculative_config {"method": "loop_self", ...}, see
+self_spec.py): after a step has sampled a token, `draft` runs the first loops of
+the model on it to propose the next tokens, and keeps the state it reached. The
+next step verifies the proposals at full depth; rows whose token was proposed
+start from the kept state instead of from loop 0 (`spec_lookup`).
+
+Pipeline self-speculation (speculator_options {"mode": "pipeline"}): several
+consecutive tokens of a request are in flight at different loops; see
+`run_pipeline_step`.
+
+Refill (speculator_options {"mode": "refill"}): per-loop execution in which a
+request whose token has exited starts its next token at once instead of waiting
+for the other requests of the step; see `run_refill_step`.
+
+Wavefront chunked prefill (hf_overrides {"loop_wavefront": true}): a prompt
+chunk does one loop per engine step instead of all of them, so that one call
+holds the newest chunk at loop 0, the one before it at loop 1, and so on; the
+decode rows of such a step run on the per-loop graphs. See
+`run_wavefront_step`.
+
 Per-loop CUDA graphs (hf_overrides {"loop_graphs": true}, on top of
 loop_compact): a step in which every request has exactly one token (a decode
 step) runs each loop as one CUDA graph instead of launching its kernels one by
-one. See `run_graph_step`. Steps with prompt chunks keep the path above.
+one. See `run_graph_step`. Steps with prompt chunks keep the path above
+(except with wavefront chunked prefill).
 """
 import json
 import os
@@ -65,7 +89,7 @@ import torch
 from vllm.compilation.cudagraph_pool import capture_pool
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.distributed.parallel_state import graph_capture
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import create_forward_context, override_forward_context
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata, build_slot_mappings_by_layer
@@ -78,8 +102,13 @@ LOOP_GRAPH_SIZES = (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512)
 
 
 class LoopedModelState(DefaultModelState):
+    # The state of this process's model runner, for the self-speculation
+    # speculator, which vLLM creates without a handle to the model.
+    current = None
+
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
+        LoopedModelState.current = self
         self.total_loops = int(model.loop_count)
         spec = model.loop_exit_spec
         self.no_exit = float(spec["no_exit"])  # threshold value the gate can never satisfy
@@ -125,6 +154,74 @@ class LoopedModelState(DefaultModelState):
         self.loop_graphs = None  # (loop, rows) -> CUDA graph of that loop on that many rows
         self.final_graphs = {}  # loop -> CUDA graph writing exit K/V into the later loops' KV
         self.step_ctl_np = None  # this step's loop_ctl rows, on the host
+        self.step_count = 0  # sampling steps so far, for the trace
+
+        # Wavefront chunked prefill: per request slot, the prompt chunks that have
+        # not done all loops yet, oldest first. A chunk is a dict: "position"
+        # (of its tokens, on the GPU), "length", "done" (loops done) and "state"
+        # (the model's row state of its tokens).
+        self.wavefront = bool(getattr(model, "loop_wavefront", False))
+        self.wave = {}
+        if self.wavefront:
+            if not (self.use_graphs and self.fold):
+                raise ValueError("loop_wavefront needs loop_compact, loop_graphs and the folded KV layout")
+            if vllm_config.speculative_config is not None:
+                raise ValueError("loop_wavefront cannot be combined with speculative decoding yet")
+            if vllm_config.cache_config.enable_prefix_caching:
+                # vLLM lets other requests reuse a prompt block once it counts as
+                # computed, which here is before its later loops have run.
+                raise ValueError("loop_wavefront needs enable_prefix_caching=False")
+
+        # Self-speculation: number of draft tokens per round (0 = off), and the
+        # states kept from drafting, by request slot and draft pass: the token
+        # and position the pass ran on, and the model's state after its loops.
+        spec = vllm_config.speculative_config
+        self.spec_drafts = 0
+        if spec is not None and spec.custom_method == "loop_self":
+            if not self.use_graphs:
+                raise ValueError("self-speculation needs loop_compact and loop_graphs")
+            self.spec_drafts = spec.num_speculative_tokens
+            # A step then has up to 1 + K rows per request.
+            most = self.max_num_reqs * (self.spec_drafts + 1)
+            self.graph_sizes = [s for s in LOOP_GRAPH_SIZES if s <= most]
+            self.spec_loops = int((spec.speculator_options or {}).get("draft_loops", 2))
+            if not 1 <= self.spec_loops < self.total_loops:
+                raise ValueError(f"draft_loops must be in [1, {self.total_loops})")
+            n, k = self.max_num_reqs, self.spec_drafts
+            self.spec_position = torch.full((n, k), -1, dtype=torch.int64, device=device)
+            self.spec_token = torch.zeros((n, k), dtype=torch.int64, device=device)
+            self.spec_state = None  # allocated with the graph buffers
+        # Pipeline mode: per request slot, the tokens in flight, oldest first
+        # (index 0 is the token the request is waiting for). On the host: how
+        # many loops each has done, and the position of the oldest. On the GPU:
+        # their ids, the token each one proposed after its first `spec_loops`
+        # loops (-1: not yet), and their state.
+        self.spec_pipeline = bool(self.spec_drafts) and (spec.speculator_options or {}).get("mode") == "pipeline"
+        if self.spec_pipeline:
+            if not self.fold or self.total_loops % self.spec_loops:
+                raise ValueError("pipeline self-speculation needs the folded KV layout and draft_loops dividing the loops")
+            n, w = self.max_num_reqs, self.spec_drafts + 1
+            self.pipe_depths = {}
+            self.pipe_position = np.full(n, -2, dtype=np.int64)
+            self.pipe_token = torch.full((n, w), -1, dtype=torch.int64, device=device)
+            self.pipe_candidate = torch.full((n, w), -1, dtype=torch.int64, device=device)
+            self.pipe_state = None  # allocated with the graph buffers
+        # Refill mode: per request slot, the token that was still looping when
+        # the last step ended: loops done (host; -1: none), id, position, state.
+        self.spec_refill = bool(self.spec_drafts) and (spec.speculator_options or {}).get("mode") == "refill"
+        if self.spec_refill:
+            if not self.fold:
+                raise ValueError("refill needs the folded KV layout")
+            n = self.max_num_reqs
+            self.refill_done = np.full(n, -1, dtype=np.int64)
+            self.refill_token = torch.full((n,), -1, dtype=torch.int64, device=device)
+            self.refill_position = torch.full((n,), -1, dtype=torch.int64, device=device)
+            self.refill_state = None  # allocated with the graph buffers
+            self.req_greedy = np.ones(n, dtype=bool)
+            # A step ends once every request has completed this many tokens (or
+            # cannot complete more in this step). 1: as soon as every request has
+            # a token. More: fewer engine steps per token, later streaming.
+            self.refill_min_tokens = int((spec.speculator_options or {}).get("min_tokens_per_step", 1))
         self.step_req_id = None  # one request id of the current step; None in dummy runs
 
     def add_request(self, req_index, new_req_data):
@@ -147,6 +244,21 @@ class LoopedModelState(DefaultModelState):
         self.req_max_loops[req_index] = max_loops
         self.req_trace.pop(req_index, None)
         self.req_whole_loops[req_index] = 0
+        self.wave.pop(req_index, None)
+        if self.wavefront and "loops" in args:
+            raise ValueError("loop_wavefront does not support a whole-request loop count")
+        if self.spec_refill:
+            self.refill_done[req_index] = -1
+            # The next token is started from the most likely token; a request
+            # that samples would mostly start the wrong one.
+            self.req_greedy[req_index] = params is not None and params.temperature == 0
+        elif self.spec_drafts:
+            if any(key in args for key in ("exit_threshold", "min_loops", "max_loops", "loops", "exit_trace")):
+                raise ValueError("self-speculation runs every token for all loops: no per-request loop settings")
+            self.spec_position[req_index] = -1  # nothing kept for the new request in this slot
+            if self.spec_pipeline:
+                self.pipe_depths.pop(req_index, None)
+                self.pipe_position[req_index] = -2
         if "loops" in args:
             loops = int(args["loops"])
             if len(args) > 1 or not 1 <= loops <= self.total_loops:
@@ -160,13 +272,13 @@ class LoopedModelState(DefaultModelState):
                 raise ValueError(f"exit_trace must be a list of depths in [1, {self.total_loops}]")
             self.req_trace[req_index] = trace
 
-    def log_loop_rows(self, loop_rows, on_graphs=False):
+    def log_loop_rows(self, loop_rows, on_graphs=False, kind="loop_rows", **extra):
         """Called by the model after a per-loop step: tokens computed in each loop,
         and whether the step ran on the per-loop CUDA graphs. The line carries one
         request id of the step, so that warmup steps (which run on made-up
         requests) can be told apart from real ones."""
         if self.trace_path and self.step_req_id is not None:
-            line = {"loop_rows": loop_rows, "first_req_id": self.step_req_id, "on_graphs": on_graphs}
+            line = {kind: loop_rows, "first_req_id": self.step_req_id, "on_graphs": on_graphs, **extra}
             with open(self.trace_path, "a") as f:
                 f.write(json.dumps(line) + "\n")
 
@@ -201,6 +313,17 @@ class LoopedModelState(DefaultModelState):
                     if out_index < len(trace):
                         per_req[i] = (self.no_exit, trace[out_index], trace[out_index])
         per_token = np.repeat(per_req, tokens_per_req, axis=0)
+        if self.spec_refill and self.req_trace:
+            # Refill: the rows after a request's first are its following tokens,
+            # which replay the following entries of its trace.
+            starts = input_batch.query_start_loc_np[:n]
+            for i in range(n):
+                trace = self.req_trace.get(int(req_index[i]))
+                if trace is not None and not prefilling[i]:
+                    for j in range(1, int(tokens_per_req[i])):
+                        out_index = int(generated[i]) + 1 + j
+                        if out_index < len(trace):
+                            per_token[starts[i] + j] = (self.no_exit, trace[out_index], trace[out_index])
         self.step_ctl_np = per_token
 
         num_tokens = per_token.shape[0]
@@ -258,7 +381,7 @@ class LoopedModelState(DefaultModelState):
             return block_tables
         if torch.is_tensor(loop):
             loop = loop.unsqueeze(-1)
-        return tuple(table * self.fold + loop for table in block_tables)
+        return tuple((table * self.fold + loop).to(table.dtype) for table in block_tables)
 
     def fold_slots(self, slots, loop):
         """Slots (block * block_size + offset) of the given loop in the folded
@@ -271,21 +394,24 @@ class LoopedModelState(DefaultModelState):
 
     def loop_attn(self, active_tokens, loop):
         """Attention metadata and slot mappings for a subset of this step's
-        tokens (a GPU index tensor, ascending) running the given loop. A
-        request is either kept whole or dropped: only single-token decode
-        requests ever leave the batch. The loop only matters with the folded
-        KV layout."""
+        tokens (a GPU index tensor, ascending) running the given loop. Of a
+        request, either all tokens are kept, or its first ones (the pipeline
+        and refill modes compute only the first row of a decode request), or
+        none. The loop only matters with the folded KV layout."""
         input_batch, block_tables, slot_mappings, attn_groups, kv_cache_config = self.attn_args
         n = input_batch.num_reqs
-        tokens_per_req = np.diff(input_batch.query_start_loc_np[: n + 1])
-        req_of_token = np.repeat(np.arange(n), tokens_per_req)
-        kept_reqs = np.unique(req_of_token[active_tokens.cpu().numpy()])
-        kept_counts = tokens_per_req[kept_reqs]
-        assert int(kept_counts.sum()) == active_tokens.numel()
+        starts = input_batch.query_start_loc_np[: n + 1]
+        req_of_token = np.repeat(np.arange(n), np.diff(starts))
+        tokens = active_tokens.cpu().numpy()
+        kept_reqs, kept_counts = np.unique(req_of_token[tokens], return_counts=True)
         query_start_loc = np.concatenate([[0], np.cumsum(kept_counts)]).astype(np.int32)
+        assert (tokens == np.concatenate([starts[r] + np.arange(c) for r, c in zip(kept_reqs, kept_counts)])).all()
         reqs_cpu = torch.from_numpy(kept_reqs)
         reqs_gpu = reqs_cpu.to(self.device)
         seq_lens_bound = input_batch.seq_lens_cpu_upper_bound[:n][reqs_cpu]
+        # A sequence ends at its last kept token.
+        last_kept = torch.from_numpy(query_start_loc[1:].astype(np.int64) - 1).to(self.device)
+        seq_lens = (input_batch.positions[active_tokens][last_kept] + 1).to(input_batch.seq_lens.dtype)
         kept_slots = self.fold_slots(slot_mappings[:, active_tokens], loop)
         metadata = build_attn_metadata(
             attn_groups=attn_groups,
@@ -294,7 +420,7 @@ class LoopedModelState(DefaultModelState):
             query_start_loc_gpu=torch.from_numpy(query_start_loc).to(self.device),
             query_start_loc_cpu=torch.from_numpy(query_start_loc),
             max_query_len=int(kept_counts.max()),
-            seq_lens=input_batch.seq_lens[:n][reqs_gpu],
+            seq_lens=seq_lens,
             max_seq_len=int(seq_lens_bound.max()),
             block_tables=self.fold_tables(tuple(table[:n][reqs_gpu] for table in block_tables), loop),
             slot_mappings=kept_slots,
@@ -328,13 +454,21 @@ class LoopedModelState(DefaultModelState):
     # unfolded block tables and slots (g_base_table, g_base_slots).
 
     def graph_step_ok(self, num_tokens):
-        """True if this step can run on the per-loop graphs: a real step in
-        which every request has exactly one token, with at most as many rows
-        as the largest graph."""
+        """True if this step can run on the per-loop graphs: a real step with
+        at most as many tokens as the largest graph has rows, in which every
+        request has one token. With the folded KV layout decode requests may
+        have several tokens (speculative decoding): every token is then a row
+        of its own."""
         if not self.use_graphs or self.step_req_id is None or self.attn_args is None:
             return False  # step_req_id is None in dummy runs (profiling, warmup without requests)
         input_batch = self.attn_args[0]
-        return input_batch.num_reqs == input_batch.num_tokens == num_tokens <= self.graph_sizes[-1]
+        if input_batch.num_tokens != num_tokens or num_tokens > self.graph_sizes[-1]:
+            return False
+        if self.spec_pipeline and input_batch.num_reqs * (self.spec_drafts + 1) > self.graph_sizes[-1]:
+            return False  # the tokens in flight would not fit the buffers
+        if input_batch.num_reqs == num_tokens:
+            return True
+        return bool(self.fold) and not input_batch.is_prefilling_np[: input_batch.num_reqs].any()
 
     def graph_attn(self, num_rows, padded, seq_bound, for_capture=False):
         """Attention metadata over the static buffers: `num_rows` one-token
@@ -426,68 +560,117 @@ class LoopedModelState(DefaultModelState):
                         self.g_final_slots,
                     )
 
-        context = get_forward_context()
-        saved = (context.attn_metadata, context.slot_mapping)
+        if self.spec_drafts:
+            self.spec_state = {
+                name: buffer.new_zeros((self.max_num_reqs, self.spec_drafts, *buffer.shape[1:]))
+                for name, buffer in self.g_state.items()
+            }
+        if self.spec_pipeline:
+            self.pipe_state = {
+                name: buffer.new_zeros((self.max_num_reqs, self.spec_drafts + 1, *buffer.shape[1:]))
+                for name, buffer in self.g_state.items()
+            }
+        if self.spec_refill:
+            self.refill_state = {
+                name: buffer.new_zeros((self.max_num_reqs, *buffer.shape[1:])) for name, buffer in self.g_state.items()
+            }
+            self.g_row_token = torch.zeros(rows, dtype=torch.int64, device=device)
         pool = current_platform.get_global_graph_pool()
         loop_graphs = {}
         torch.cuda.synchronize(device)
-        try:
-            with graph_capture(device) as capture_context:
-                stream = capture_context.stream
-                for n in reversed(self.graph_sizes):
-                    self.g_seq_lens[:n] = 1
-                    context.attn_metadata, context.slot_mapping = self.graph_attn(
-                        n, n, torch.ones(n, dtype=torch.int32), for_capture=True
-                    )
+        with graph_capture(device) as capture_context:
+            stream = capture_context.stream
+            for n in reversed(self.graph_sizes):
+                self.g_seq_lens[:n] = 1
+                metadata, slots = self.graph_attn(n, n, torch.ones(n, dtype=torch.int32), for_capture=True)
+                # The attention layers find their metadata in the forward context.
+                with override_forward_context(create_forward_context(metadata, self.vllm_config, slot_mapping=slots)):
                     for loop in range(self.total_loops if self.graph_per_loop else 1):
                         loop_graphs[loop, n] = capture(
                             lambda: model.loop_graph_run(
                                 loop, n, self.g_state, self.g_positions, self.g_ctl, self.g_exit, self.g_kv_stage
                             )
                         )
-                if self.g_kv_modules is not None:
-                    for loop in range(1 if self.fold else self.total_loops - 1):
-                        self.final_graphs[loop] = capture(lambda: write_exit_kv(loop))
-        finally:
-            context.attn_metadata, context.slot_mapping = saved
+            if self.g_kv_modules is not None:
+                for loop in range(1 if self.fold else self.total_loops - 1):
+                    self.final_graphs[loop] = capture(lambda: write_exit_kv(loop))
         torch.cuda.synchronize(device)
         self.loop_graphs = loop_graphs
 
-    def run_graph_step(self, positions, loop_ctl, fill_state, read_output):
-        """Run all loops of a decode step on the per-loop graphs.
+    def run_graph_step(self, positions, loop_ctl, fill_state, read_output, start=None, reqs=None):
+        """Run a step on the per-loop graphs, one buffer row per token.
 
         fill_state(state, n): the model writes the rows' initial state into
         the first n rows of its buffers. read_output(state, rows): the model's
-        output for the given buffer rows after their exit loop. Returns the
-        output of every token of the step, its exit depth, and the number of
-        rows computed in each loop.
+        output for the given buffer rows after their exit loop. start: loops
+        each row has already done (host array; None = none), for rows that
+        continue from a kept state; rows of one request must then be ordered
+        so that an earlier token has never done fewer loops than a later one.
+        Returns the output of every token of the step, its exit depth, and the
+        number of rows computed in each call.
+
+        reqs (host array of request numbers of the step, each with one token):
+        run only the rows of these requests, for a step that also holds prompt
+        chunks. positions and loop_ctl are still those of the whole step; the
+        returned output and depth have one row per request of reqs.
         """
         if self.loop_graphs is None:
             self.capture_graphs()
         input_batch, block_tables, slot_mappings, _, _ = self.attn_args
         n = positions.shape[0]
+        num_reqs = input_batch.num_reqs
         state = self.g_state
-        fill_state(state, n)
-        self.g_positions[:n] = positions
-        self.g_seq_lens[:n] = input_batch.seq_lens[:n]
-        self.g_base_table[:n] = block_tables[0][:n]
-        self.g_base_slots[0, :n] = slot_mappings[0, :n]
+        ctl = self.step_ctl_np[:n]
+        base_slots = slot_mappings[0, :n]
+        if reqs is not None:
+            rows_np = input_batch.query_start_loc_np[:num_reqs][reqs].astype(np.int64)
+            rows = torch.from_numpy(rows_np).to(self.device)
+            reqs_cpu = torch.from_numpy(reqs.astype(np.int64))
+            n = len(reqs)
+            positions, loop_ctl, base_slots = positions[rows], loop_ctl[rows], slot_mappings[0, rows]
+            ctl = self.step_ctl_np[rows_np]
+            fill_state(state, n)
+            self.g_positions[:n] = positions
+            self.g_seq_lens[:n] = positions + 1  # one token per request: the sequence ends at it
+            self.g_base_table[:n] = block_tables[0][:num_reqs][reqs_cpu.to(self.device)]
+            seq_bound = input_batch.seq_lens_cpu_upper_bound[:num_reqs][reqs_cpu].to(torch.int32)
+        elif n == num_reqs:
+            fill_state(state, n)
+            self.g_positions[:n] = positions
+            self.g_seq_lens[:n] = input_batch.seq_lens[:n]
+            self.g_base_table[:n] = block_tables[0][:n]
+            seq_bound = input_batch.seq_lens_cpu_upper_bound[:n].to(torch.int32)
+        else:
+            # Several tokens per request: every token is a sequence of its own
+            # that ends at its position. The K/V of all rows of a call are
+            # written before any row attends, so a token sees the earlier
+            # tokens of its request that are in the same call.
+            fill_state(state, n)
+            self.g_positions[:n] = positions
+            tokens_per_req = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])
+            req_of_token = torch.from_numpy(np.repeat(np.arange(num_reqs), tokens_per_req))
+            self.g_seq_lens[:n] = positions + 1
+            self.g_base_table[:n] = block_tables[0][:num_reqs][req_of_token.to(self.device)]
+            seq_bound = input_batch.seq_lens_cpu_upper_bound[:num_reqs][req_of_token].to(torch.int32)
+        self.g_base_slots[0, :n] = base_slots
         self.g_ctl[:n] = loop_ctl
         torch.arange(n, out=self.g_token[:n])
         buffers = [*state.values(), self.g_positions, self.g_seq_lens, self.g_base_table, self.g_ctl, self.g_token]
 
         # Host copies of what decides the exits, for the rows still looping.
-        ctl = self.step_ctl_np[:n]
         gate = self.gate_active(ctl[:, 0])
         min_loops, max_loops = ctl[:, 1], ctl[:, 2]
-        seq_bound = input_batch.seq_lens_cpu_upper_bound[:n].to(torch.int32)
+        done = np.zeros(n, dtype=np.int64) if start is None else start.astype(np.int64)  # loops done per row
 
-        output = depth = None
+        output = positions.new_zeros(0)
+        depth = torch.zeros(n, dtype=torch.float32, device=self.device)
         loop_rows = []
         rows_changed = True  # the buffers hold other rows than at the last metadata build
-        for loop in range(self.total_loops):
+        while n > 0:
             loop_rows.append(n)
             padded = next(s for s in self.graph_sizes if s >= n)
+            # The loop this call runs: the same for all rows, or one per row.
+            loop = int(done[0]) if (done == done[0]).all() else torch.from_numpy(done).to(self.device)
             if self.fold:
                 self.g_block_table[:n] = self.fold_tables((self.g_base_table[:n],), loop)[0]
                 self.g_slots[0, :n] = self.fold_slots(self.g_base_slots[0, :n], loop)
@@ -499,10 +682,10 @@ class LoopedModelState(DefaultModelState):
                 rows_changed = False
             self.loop_graphs[loop if self.graph_per_loop else 0, padded].replay()
 
-            loops_done = loop + 1
-            if not (gate & (min_loops <= loops_done)).any():
+            done = done + 1
+            if not (gate & (min_loops <= done)).any():
                 # No gate can fire after this loop: the exits are known without asking the GPU.
-                exits = max_loops <= loops_done
+                exits = max_loops <= done
             else:
                 exits = self.g_exit[:n].cpu().numpy()  # host waits for the GPU here
             if not exits.any():
@@ -511,21 +694,12 @@ class LoopedModelState(DefaultModelState):
             exit_rows = torch.from_numpy(np.flatnonzero(exits)).to(self.device)
             exit_tokens = self.g_token[exit_rows]
             exit_output = read_output(state, exit_rows)
-            if output is None:
+            if output.numel() == 0:
                 output = exit_output.new_zeros((positions.shape[0], exit_output.shape[-1]))
-                depth = torch.zeros(positions.shape[0], dtype=torch.float32, device=self.device)
             output[exit_tokens] = exit_output
-            depth[exit_tokens] = float(loops_done)
-            if self.g_kv_modules is not None and loops_done < self.total_loops:
-                if self.fold:
-                    for later in range(loops_done, self.total_loops):
-                        self.g_final_slots.fill_(PAD_SLOT_ID)
-                        self.g_final_slots[exit_rows] = self.fold_slots(self.g_base_slots[0, exit_rows], later)
-                        self.final_graphs[0].replay()
-                else:
-                    self.g_final_slots.fill_(PAD_SLOT_ID)
-                    self.g_final_slots[exit_rows] = self.g_slots[0, exit_rows]
-                    self.final_graphs[loop].replay()
+            exit_done = done[exits]
+            depth[exit_tokens] = torch.from_numpy(exit_done).to(self.device, torch.float32)
+            self.write_exit_kv(exit_rows, exit_done, loop)
 
             keep = np.flatnonzero(~exits)
             n = len(keep)
@@ -537,8 +711,650 @@ class LoopedModelState(DefaultModelState):
                 buffer[:n] = buffer[keep_rows]
             self.g_base_slots[0, :n] = self.g_base_slots[0, keep_rows]
             gate, min_loops, max_loops, seq_bound = gate[keep], min_loops[keep], max_loops[keep], seq_bound[keep_cpu]
+            done = done[keep]
             rows_changed = True
         return output, depth, loop_rows
+
+    # ---- Wavefront chunked prefill -------------------------------------------
+
+    def step_has_prompt(self):
+        """True in a real step that contains a prompt chunk."""
+        if self.step_req_id is None or self.attn_args is None:
+            return False
+        input_batch = self.attn_args[0]
+        return bool(input_batch.is_prefilling_np[: input_batch.num_reqs].any())
+
+    def run_wavefront_step(self, embeddings, positions, loop_ctl):
+        """A step that contains a prompt chunk, with wavefront chunked prefill
+        (vllm-rlt's WCPB).
+
+        Without it, a prompt chunk runs all loops in the step that schedules
+        it: as many calls as the model has loops, each with the rows of one
+        chunk. Here the chunk runs loop 0 in that step and one more loop in
+        each following step of its request, so that one call holds the newest
+        chunk at loop 0, the chunk before it at loop 1, and so on: the same
+        rows x loops in a quarter of the calls (for 4 loops), which is what
+        matters when chunks are small. The calls are eager passes
+        (`wavefront_call`). A token of a chunk at loop d reads the
+        loop-d K/V of everything before it, which the earlier chunks wrote one
+        step earlier.
+
+        In the step that ends a request's prompt, its chunks run all remaining
+        loops, and the state of the last prompt token is the request's output.
+
+        The rows of the requests past their prompt run on the per-loop graphs
+        (`run_graph_step`), as in a step without prompt chunks.
+
+        vLLM counts a prompt token as computed once it has been scheduled, so
+        other requests must not read these blocks in between: prefix caching
+        has to be off.
+
+        embeddings, positions, loop_ctl: of all rows of the step. Returns the
+        output of every row (zeros for prompt rows that are not the last of
+        their prompt), its exit depth, the number of rows of every call, and
+        how many of the calls (the last ones) were graph replays.
+        """
+        input_batch, block_tables, _, _, kv_cache_config = self.attn_args
+        model, device = self.model, self.device
+        num_reqs = input_batch.num_reqs
+        starts = input_batch.query_start_loc_np[: num_reqs + 1]
+        tokens_per_req = np.diff(starts)
+        prefilling = input_batch.is_prefilling_np[:num_reqs]
+        slot_np = input_batch.idx_mapping_np[:num_reqs]
+        ends_prompt = prefilling & (
+            input_batch.num_computed_prefill_tokens_np[:num_reqs] + tokens_per_req >= input_batch.prefill_len_np[:num_reqs]
+        )
+        block_size = kv_cache_config.kv_cache_groups[0].block_size
+        table = block_tables[0][:num_reqs]
+        bound = input_batch.seq_lens_cpu_upper_bound[:num_reqs]
+        output = torch.zeros_like(embeddings)
+        depth = torch.zeros(embeddings.shape[0], dtype=torch.float32, device=device)
+
+        chunks = []  # (request, chunk) of every prompt chunk in flight, by request, oldest chunk first
+        for r in np.flatnonzero(prefilling):
+            kept = self.wave.setdefault(int(slot_np[r]), [])
+            rows = slice(int(starts[r]), int(starts[r + 1]))
+            state = model.loop_graph_state(int(tokens_per_req[r]), device)
+            model.loop_graph_begin(state, slice(None), embeddings[rows])
+            # A copy: `positions` is a view of a buffer vLLM refills every step.
+            position = positions[rows].to(torch.int64).clone()
+            kept.append({"position": position, "length": int(tokens_per_req[r]), "done": 0, "state": state})
+            chunks.extend((r, chunk) for chunk in kept)
+
+        calls = []
+        first_call = True
+        while True:
+            # Every chunk does one loop; the chunks of a prompt that ends in this step do all that is left.
+            running = [(r, c) for r, c in chunks if c["done"] < self.total_loops and (first_call or ends_prompt[r])]
+            if not running:
+                break
+            calls.append(sum(c["length"] for _, c in running))
+            self.wavefront_call(running, table, block_size, bound)
+            first_call = False
+
+        for r in np.flatnonzero(prefilling):
+            slot = int(slot_np[r])
+            if ends_prompt[r]:
+                last = self.wave.pop(slot)[-1]
+                row = int(starts[r + 1]) - 1
+                output[row] = model.loop_graph_output(last["state"], slice(last["length"] - 1, last["length"]))[0]
+                depth[row] = float(self.total_loops)
+            else:
+                self.wave[slot] = [c for c in self.wave[slot] if c["done"] < self.total_loops]
+
+        decode_reqs = np.flatnonzero(~prefilling)
+        if len(decode_reqs) == 0:
+            return output, depth, calls, 0
+        assert (tokens_per_req[decode_reqs] == 1).all()
+        rows = torch.from_numpy(starts[decode_reqs].astype(np.int64)).to(device)
+        decode_output, decode_depth, graph_calls = self.run_graph_step(
+            positions,
+            loop_ctl,
+            lambda state, n: model.loop_graph_begin(state, slice(0, n), embeddings[rows]),
+            model.loop_graph_output,
+            reqs=decode_reqs,
+        )
+        output[rows] = decode_output
+        depth[rows] = decode_depth
+        return output, depth, calls + graph_calls, len(graph_calls)
+
+    def wavefront_call(self, running, table, block_size, bound):
+        """One loop for every token of the given prompt chunks: a list of
+        (request, chunk). One eager pass over all their rows, with one
+        attention sequence per chunk (its tokens are the queries, everything up
+        to its end is the context), at the chunk's own loop.
+
+        Not on the per-loop graphs: those are captured for one-token
+        sequences, and as one-token sequences the tokens of a chunk would each
+        read the whole context on their own (measured: a 64-row call took about
+        15 ms longer than this pass)."""
+        _, _, _, attn_groups, kv_cache_config = self.attn_args
+        model, device = self.model, self.device
+        lengths = [chunk["length"] for _, chunk in running]
+        state = {name: torch.cat([chunk["state"][name] for _, chunk in running]) for name in running[0][1]["state"]}
+        positions = torch.cat([chunk["position"] for _, chunk in running])
+        n = positions.shape[0]
+        query_start = np.concatenate([[0], np.cumsum(lengths)]).astype(np.int32)
+        reqs = torch.tensor([int(r) for r, _ in running], device=device)
+        loops = torch.tensor([chunk["done"] for _, chunk in running], device=device)
+        lengths_dev = torch.tensor(lengths, device=device)
+        row_req, row_loop = reqs.repeat_interleave(lengths_dev), loops.repeat_interleave(lengths_dev)
+        block = table[row_req].gather(1, torch.div(positions, block_size, rounding_mode="floor").unsqueeze(1)).squeeze(1)
+        slots = self.fold_slots((block * block_size + positions % block_size).unsqueeze(0), row_loop)
+        last = torch.from_numpy(query_start[1:].astype(np.int64) - 1).to(device)
+        seq_bound = torch.tensor([int(bound[r]) for r, _ in running], dtype=torch.int32)
+        metadata = build_attn_metadata(
+            attn_groups=attn_groups,
+            num_reqs=len(running),
+            num_tokens=n,
+            query_start_loc_gpu=torch.from_numpy(query_start).to(device),
+            query_start_loc_cpu=torch.from_numpy(query_start),
+            max_query_len=max(lengths),
+            seq_lens=(positions[last] + 1).to(torch.int32),
+            max_seq_len=int(seq_bound.max()),
+            block_tables=self.fold_tables((table[reqs],), loops),
+            slot_mappings=slots,
+            kv_cache_config=kv_cache_config,
+            seq_lens_cpu_upper_bound=seq_bound,
+            positions=positions,
+            is_prefilling=torch.ones(len(running), dtype=torch.bool),
+        )
+        context = create_forward_context(
+            metadata, self.vllm_config, slot_mapping=build_slot_mappings_by_layer(slots, kv_cache_config)
+        )
+        ctl = self.full_depth_row.repeat(n, 1)
+        with override_forward_context(context):
+            model.loop_graph_run(0, n, state, positions, ctl, torch.zeros(n, dtype=torch.bool, device=device), None)
+        at = 0
+        for _, chunk in running:
+            chunk["state"] = {name: rows[at : at + chunk["length"]] for name, rows in state.items()}
+            chunk["done"] += 1
+            at += chunk["length"]
+
+    def write_exit_kv(self, exit_rows, exit_done, loop):
+        """With one KV per loop: the K/V a row stored in its exit loop also goes
+        into the KV of the loops it will not run. exit_rows: buffer rows that
+        exited in the call just made; exit_done: loops each has done (host);
+        loop: the loop that call ran (only read with one KV module per loop,
+        where it is the same for all rows)."""
+        if self.g_kv_modules is None or not (exit_done < self.total_loops).any():
+            return
+        if self.fold:
+            for later in range(int(exit_done.min()), self.total_loops):
+                rows = exit_rows[torch.from_numpy(exit_done <= later).to(self.device)]
+                self.g_final_slots.fill_(PAD_SLOT_ID)
+                self.g_final_slots[rows] = self.fold_slots(self.g_base_slots[0, rows], later)
+                self.final_graphs[0].replay()
+        else:
+            self.g_final_slots.fill_(PAD_SLOT_ID)
+            self.g_final_slots[exit_rows] = self.g_slots[0, exit_rows]
+            self.final_graphs[loop].replay()
+
+    # ---- Self-speculation ----------------------------------------------------
+
+    def draft(self, input_batch, num_sampled, last_sampled, num_computed, drafts):
+        """Propose `drafts.shape[1]` tokens for every request of the step that
+        has just sampled a token (num_sampled > 0); the other requests get -1.
+
+        Pass j runs the first `spec_loops` loops of the model on one token per
+        request (the sampled token, then the token proposed by pass j - 1) at
+        the position after the previous one, and proposes the most likely next
+        token from the state it reaches. The passes write the K/V of those
+        loops for their positions, which vLLM has reserved (num_lookahead_tokens
+        of the speculator config), and the state is kept for `spec_lookup`.
+        """
+        num_reqs = input_batch.num_reqs
+        drafts.fill_(-1)
+        if num_reqs > self.graph_sizes[-1] or self.attn_args is None:
+            return
+        if self.loop_graphs is None:
+            self.capture_graphs()
+        _, block_tables, _, _, kv_cache_config = self.attn_args
+        model = self.model
+        n = num_reqs
+        block_size = kv_cache_config.kv_cache_groups[0].block_size
+        slot = input_batch.idx_mapping[:n]  # request slots of the rows
+        active = num_sampled[:n] > 0
+        tokens = last_sampled.view(-1)[slot].to(torch.int64)
+        first = num_computed[slot].to(torch.int64)  # position of the token just sampled
+        table = block_tables[0][:n]
+        self.g_base_table[:n] = table
+        self.g_ctl[:n] = self.full_depth_row
+        seq_bound = input_batch.seq_lens_cpu_upper_bound[:n].to(torch.int32) + drafts.shape[1] + 1
+        padded = next(s for s in self.graph_sizes if s >= n)
+        for j in range(drafts.shape[1]):
+            position = first + j
+            model.loop_graph_begin(self.g_state, slice(0, n), model.embed_input_ids(tokens))
+            # A request at the end of its context has no room for proposals: its
+            # row is computed like the others, but writes nothing and proposes -1.
+            column = torch.div(position, block_size, rounding_mode="floor")
+            active = active & (column < table.shape[1])
+            column = column.clamp(max=table.shape[1] - 1)
+            self.g_positions[:n] = position
+            self.g_seq_lens[:n] = torch.clamp(position + 1, max=table.shape[1] * block_size)
+            block = table.gather(1, column.unsqueeze(1)).squeeze(1)
+            # Requests without a new token write nothing either.
+            self.g_base_slots[0, :n] = torch.where(active, block * block_size + position % block_size, PAD_SLOT_ID)
+            for loop in range(self.spec_loops):
+                if self.fold:
+                    self.g_block_table[:n] = self.fold_tables((self.g_base_table[:n],), loop)[0]
+                    self.g_slots[0, :n] = self.fold_slots(self.g_base_slots[0, :n], loop)
+                if loop == 0:
+                    self.graph_attn(n, padded, seq_bound)
+                self.loop_graphs[loop if self.graph_per_loop else 0, padded].replay()
+            for name, buffer in self.g_state.items():
+                self.spec_state[name][slot, j] = buffer[:n]
+            self.spec_position[slot, j] = torch.where(active, position, -1)
+            self.spec_token[slot, j] = tokens
+            tokens = model.compute_logits(model.loop_graph_output(self.g_state, slice(0, n))).argmax(-1)
+            drafts[:n, j] = torch.where(active, tokens, -1)
+        self.log_loop_rows([n] * (drafts.shape[1] * self.spec_loops), on_graphs=True, kind="draft_rows")
+
+    def run_refill_step(self, positions, loop_ctl):
+        """Per-loop execution with refill, for a step in which every request
+        waits for a token: what the public looped engines do by default.
+
+        Every request has one row. A call runs one loop on all rows, each at
+        its own depth. When a row's token exits, its output is recorded, and
+        the request starts its next token in the same row right away: the most
+        likely token after the one that exited, at the next position. The step
+        ends when every request has completed at least one token
+        (`min_tokens_per_step` of the speculator options, default 1); tokens
+        still looping then are kept and continue in the next step.
+
+        vLLM schedules 1 + K rows per request for this (K =
+        num_speculative_tokens) and takes the output of row j as the output of
+        the request's j-th token of the step. The id of a token started here is
+        written into vLLM's input row once the token has completed. That is
+        where vLLM's sampler looks for proposals: it accepts a row only if its
+        own sample for the previous row is that token, so the output stays
+        what vLLM would have produced without refill. A request therefore completes at most 1 + K tokens per
+        step, and only greedy requests start tokens early.
+
+        Returns the output and exit depth of every row of the step (zeros for
+        rows without a completed token) and the rows of every call.
+        """
+        if self.loop_graphs is None:
+            self.capture_graphs()
+        input_batch, block_tables, _, _, kv_cache_config = self.attn_args
+        model, device, state = self.model, self.device, self.g_state
+        num_reqs = input_batch.num_reqs
+        block_size = kv_cache_config.kv_cache_groups[0].block_size
+        table = block_tables[0][:num_reqs]
+        max_position = table.shape[1] * block_size
+        starts = input_batch.query_start_loc_np[: num_reqs + 1]
+        room = np.diff(starts)  # rows vLLM gave each request: the tokens it may complete in this step
+        first_row_np = starts[:num_reqs].astype(np.int64)
+        first_row = torch.from_numpy(first_row_np).to(device)
+        slot_np = input_batch.idx_mapping_np[:num_reqs]
+        slot = input_batch.idx_mapping[:num_reqs]
+        ids = input_batch.input_ids  # vLLM's buffer; its sampler reads the proposals from it after the forward
+        head_token, head_position = ids[first_row].to(torch.int64), positions[first_row].to(torch.int64)
+
+        def slots_of(table_rows, position):
+            block = table_rows.gather(1, torch.div(position, block_size, rounding_mode="floor").unsqueeze(1)).squeeze(1)
+            return block * block_size + position % block_size
+
+        # Is the token a request waits for the one that was still looping when the last step ended?
+        same = (self.refill_token[slot] == head_token) & (self.refill_position[slot] == head_position)
+        answer = torch.stack([same.to(torch.int64), head_position]).cpu().numpy()  # host waits for the GPU here
+        position_np = answer[1].copy()  # position of each request's current token
+        kept = self.refill_done[slot_np]
+        done = np.where(answer[0].astype(bool) & (kept > 0), kept, 0)  # loops done by each row's token
+        self.refill_done[slot_np] = -1
+
+        n = num_reqs
+        model.loop_graph_begin(state, slice(0, n), model.embed_input_ids(head_token))
+        continuing = np.flatnonzero(done > 0)
+        if len(continuing):
+            rows = torch.from_numpy(continuing).to(device)
+            for name, buffer in state.items():
+                buffer[rows] = self.refill_state[name][slot[rows]]
+        self.g_positions[:n] = head_position
+        self.g_seq_lens[:n] = (head_position + 1).to(self.g_seq_lens.dtype)
+        self.g_base_table[:n] = table
+        self.g_base_slots[0, :n] = slots_of(table, head_position)
+        self.g_ctl[:n] = loop_ctl[first_row]
+        self.g_row_token[:n] = head_token
+        buffers = [*state.values(), self.g_positions, self.g_seq_lens, self.g_base_table, self.g_ctl, self.g_row_token]
+
+        row_req = np.arange(n)  # request of each buffer row
+        row_ctl = self.step_ctl_np[first_row_np].copy()  # (threshold, min_loops, max_loops) of each row's token
+        completed = np.zeros(num_reqs, dtype=np.int64)  # tokens each request has completed in this step
+        target = np.minimum(self.refill_min_tokens, room)  # tokens after which a request no longer holds the step open
+        output = None
+        depth = torch.zeros(positions.shape[0], dtype=torch.float32, device=device)
+        loop_rows = []
+        rows_changed = True
+        while n > 0:
+            loop_rows.append(n)
+            padded = next(s for s in self.graph_sizes if s >= n)
+            loop = int(done[0]) if (done == done[0]).all() else torch.from_numpy(done).to(device)
+            self.g_block_table[:n] = self.fold_tables((self.g_base_table[:n],), loop)[0]
+            self.g_slots[0, :n] = self.fold_slots(self.g_base_slots[0, :n], loop)
+            if rows_changed:
+                self.graph_attn(n, padded, torch.from_numpy((position_np[row_req] + 1).astype(np.int32)))
+                rows_changed = False
+            self.loop_graphs[0, padded].replay()
+
+            done = done + 1
+            if not (self.gate_active(row_ctl[:, 0]) & (row_ctl[:, 1] <= done)).any():
+                exits = row_ctl[:, 2] <= done  # no gate can fire: known without asking the GPU
+            else:
+                exits = self.g_exit[:n].cpu().numpy()  # host waits for the GPU here
+            if not exits.any():
+                continue
+
+            exit_rows_np = np.flatnonzero(exits)
+            exit_rows = torch.from_numpy(exit_rows_np).to(device)
+            reqs = row_req[exits]
+            hidden = model.loop_graph_output(state, exit_rows)
+            if output is None:
+                output = hidden.new_zeros((positions.shape[0], hidden.shape[-1]))
+            step_rows = torch.from_numpy(first_row_np[reqs] + completed[reqs]).to(device)
+            output[step_rows] = hidden
+            # Only now does vLLM's input row get the token: its sampler takes a
+            # row that holds a token as completed, and reads the row's output.
+            ids[step_rows] = self.g_row_token[exit_rows].to(ids.dtype)
+            depth[step_rows] = torch.from_numpy(done[exits]).to(device, torch.float32)
+            self.write_exit_kv(exit_rows, done[exits], loop)
+            completed[reqs] += 1
+
+            # A request with room left, greedy sampling and context left can start its next token.
+            go_on = (completed[reqs] < room[reqs]) & self.req_greedy[slot_np[reqs]] & (position_np[reqs] + 1 < max_position)
+            target[reqs[~go_on]] = 1  # the others have their token and wait
+            if (completed >= target).all():
+                # The step is over. Tokens still looping are kept for the next step.
+                running = np.flatnonzero(~exits)
+                if len(running):
+                    rows = torch.from_numpy(running).to(device)
+                    slots = slot[torch.from_numpy(row_req[running]).to(device)]
+                    for name, buffer in state.items():
+                        self.refill_state[name][slots] = buffer[rows]
+                    self.refill_token[slots] = self.g_row_token[rows]
+                    self.refill_position[slots] = self.g_positions[rows].to(torch.int64)
+                    self.refill_done[slot_np[row_req[running]]] = done[running]
+                break
+
+            # Those that can go on start their next token in the same row.
+            if go_on.any():
+                rows_np, r = exit_rows_np[go_on], reqs[go_on]
+                rows = torch.from_numpy(rows_np).to(device)
+                tokens = model.compute_logits(model.loop_graph_output(state, rows)).argmax(-1)
+                new_rows = torch.from_numpy(first_row_np[r] + completed[r]).to(device)
+                position_np[r] += 1
+                position = torch.from_numpy(position_np[r]).to(device)
+                model.loop_graph_begin(state, rows, model.embed_input_ids(tokens))
+                self.g_positions[rows] = position.to(self.g_positions.dtype)
+                self.g_seq_lens[rows] = (position + 1).to(self.g_seq_lens.dtype)
+                self.g_base_slots[0, rows] = slots_of(self.g_base_table[rows], position)
+                self.g_ctl[rows] = loop_ctl[new_rows]
+                self.g_row_token[rows] = tokens
+                done[rows_np] = 0
+                row_ctl[rows_np] = self.step_ctl_np[first_row_np[r] + completed[r]]
+            # The other requests whose token exited wait for the end of the step.
+            leaving = exits.copy()
+            leaving[exit_rows_np[go_on]] = False
+            keep = np.flatnonzero(~leaving)
+            if len(keep) < n:
+                n = len(keep)
+                keep_rows = torch.from_numpy(keep).to(device)
+                for buffer in buffers:
+                    buffer[:n] = buffer[keep_rows]
+                self.g_base_slots[0, :n] = self.g_base_slots[0, keep_rows]
+                row_req, row_ctl, done = row_req[keep], row_ctl[keep], done[keep]
+            rows_changed = True
+        return output, depth, loop_rows
+
+    def pipeline_mask_rows(self):
+        """Pipeline and refill modes, for a step that does not run on the
+        graphs: only the first row of every request (the token it waits for)
+        may write K/V. The other rows are slots vLLM scheduled for proposals;
+        their positions belong to the tokens in flight. Returns the rows to
+        compute (the first row of every decode request and all rows of prompt
+        chunks), or None in a dummy run."""
+        if self.attn_args is None or self.step_req_id is None:
+            return None
+        input_batch, block_tables, slot_mappings, attn_groups, kv_cache_config = self.attn_args
+        num_reqs = input_batch.num_reqs
+        starts = input_batch.query_start_loc_np[: num_reqs + 1]
+        first = np.zeros(int(starts[-1]), dtype=bool)
+        decode = ~input_batch.is_prefilling_np[:num_reqs]
+        for r in range(num_reqs):
+            first[starts[r] : starts[r + 1]] = not decode[r]  # prompt chunks write all their rows
+            first[starts[r]] = True
+        masked = slot_mappings.clone()
+        masked[:, torch.from_numpy(np.flatnonzero(~first)).to(self.device)] = PAD_SLOT_ID
+        self.attn_args = (input_batch, block_tables, masked, attn_groups, kv_cache_config)
+        return torch.from_numpy(np.flatnonzero(first)).to(self.device)
+
+    def run_pipeline_step(self, input_ids, positions):
+        """Pipeline self-speculation (vllm-rlt's speculative mode "pipeline"),
+        for a step in which every request waits for one token.
+
+        Each request has a few consecutive tokens in flight. One sub-step runs
+        `spec_loops` loops on all of them, each at its own depth. A token that
+        has done its first `spec_loops` loops proposes the next token, which
+        joins at the following position. The step ends when the oldest token
+        of every request has done all loops; its state is the output. vLLM
+        then samples the request's next token: if it is the token that was
+        proposed, the tokens in flight stay (the next step may need a single
+        sub-step); if not, they are dropped. The rows vLLM schedules for
+        proposals are not used: this state proposes nothing to vLLM
+        (LoopSelfSpeculator returns -1), so that vLLM takes one token per step
+        from the first row of each request.
+
+        Returns the output and exit depth of every row of the step (zeros
+        except for the first row of each request), the rows of every loop
+        call, and the number of sub-steps.
+        """
+        if self.loop_graphs is None:
+            self.capture_graphs()
+        input_batch, block_tables, _, _, kv_cache_config = self.attn_args
+        model, device, state = self.model, self.device, self.g_state
+        num_reqs = input_batch.num_reqs
+        width, per_substep, total = self.spec_drafts + 1, self.spec_loops, self.total_loops
+        block_size = kv_cache_config.kv_cache_groups[0].block_size
+        table = block_tables[0][:num_reqs]
+        max_position = table.shape[1] * block_size
+        first_row = torch.from_numpy(input_batch.query_start_loc_np[:num_reqs].astype(np.int64)).to(device)
+        slot_np = input_batch.idx_mapping_np[:num_reqs]
+        slot = input_batch.idx_mapping[:num_reqs]
+        head_token, head_position = input_ids[first_row].to(torch.int64), positions[first_row].to(torch.int64)
+
+        # Does the token the request now waits for continue what is in flight?
+        expected = torch.from_numpy(self.pipe_position[slot_np] + 1).to(device)
+        same = (self.pipe_token[slot, 1] == head_token) & (expected == head_position)
+        answer = torch.stack([same.to(torch.int64), head_position.to(torch.int64)]).cpu().numpy()  # host waits here
+        position_np = answer[1]
+        continued, fresh = [], []
+        for r in range(num_reqs):
+            depths = self.pipe_depths.get(int(slot_np[r]))
+            if answer[0][r] and depths is not None and len(depths) > 1:
+                self.pipe_depths[int(slot_np[r])] = depths[1:]
+                continued.append(r)
+            else:
+                self.pipe_depths[int(slot_np[r])] = [0]
+                fresh.append(r)
+            self.pipe_position[slot_np[r]] = position_np[r]
+        if continued:
+            slots = slot[torch.tensor(continued, device=device)]
+            for buffer in (self.pipe_token, self.pipe_candidate, *self.pipe_state.values()):
+                buffer[slots] = buffer[slots].roll(-1, dims=1)
+            self.pipe_token[slots, width - 1] = -1
+            self.pipe_candidate[slots, width - 1] = -1
+        if fresh:
+            rows = torch.tensor(fresh, device=device)
+            self.pipe_token[slot[rows]] = -1
+            self.pipe_candidate[slot[rows]] = -1
+            self.pipe_token[slot[rows], 0] = head_token[rows]
+
+        output = None
+        hidden_size = None
+
+        def emit(reqs, hidden):
+            nonlocal output
+            if output is None:
+                output = hidden.new_zeros((positions.shape[0], hidden.shape[-1]))
+            output[first_row[reqs]] = hidden
+
+        # Buffer rows: the tokens in flight that still have loops to do. Host
+        # arrays give each row's request, its index among the request's tokens
+        # and the loops it has done.
+        row_req = np.array([r for r in range(num_reqs) for d in self.pipe_depths[int(slot_np[r])] if d < total], dtype=np.int64)
+        row_index = np.array(
+            [i for r in range(num_reqs) for i, d in enumerate(self.pipe_depths[int(slot_np[r])]) if d < total], dtype=np.int64
+        )
+        done = np.array([d for r in range(num_reqs) for d in self.pipe_depths[int(slot_np[r])] if d < total], dtype=np.int64)
+        # Oldest tokens that finished while the request waited for others in an earlier step.
+        ready = [r for r in range(num_reqs) if self.pipe_depths[int(slot_np[r])][0] >= total]
+        if ready:
+            reqs = torch.tensor(ready, device=device)
+            emit(reqs, model.loop_graph_output({k: v[slot[reqs], 0] for k, v in self.pipe_state.items()}, slice(None)))
+
+        def place(rows, reqs, indexes, new_tokens=None):
+            """Fill buffer rows `rows` for the tokens (request, index) given on the host."""
+            req_dev = torch.from_numpy(reqs).to(device)
+            index_dev = torch.from_numpy(indexes).to(device)
+            position = head_position[req_dev] + index_dev
+            if new_tokens is None:
+                for name, buffer in state.items():
+                    buffer[rows] = self.pipe_state[name][slot[req_dev], index_dev]
+                starting = torch.from_numpy(np.flatnonzero(self.row_done(reqs, indexes, slot_np) == 0)).to(device)
+                if starting.numel():
+                    ids = self.pipe_token[slot[req_dev[starting]], index_dev[starting]]
+                    model.loop_graph_begin(state, rows[starting], model.embed_input_ids(ids))
+            else:
+                model.loop_graph_begin(state, rows, model.embed_input_ids(new_tokens))
+            self.g_positions[rows] = position
+            self.g_seq_lens[rows] = (position + 1).to(self.g_seq_lens.dtype)
+            self.g_base_table[rows] = table[req_dev]
+            block = table[req_dev].gather(1, torch.div(position, block_size, rounding_mode="floor").unsqueeze(1)).squeeze(1)
+            self.g_base_slots[0, rows] = block * block_size + position % block_size
+
+        n = len(row_req)
+        if n:
+            place(torch.arange(n, device=device), row_req, row_index)
+            self.g_ctl[:n] = self.full_depth_row
+        buffers = [*state.values(), self.g_positions, self.g_seq_lens, self.g_base_table]
+
+        loop_rows, substeps, rows_changed = [], 0, True
+        while any(self.pipe_depths[int(slot_np[r])][0] < total for r in range(num_reqs)):
+            substeps += 1
+            for _ in range(per_substep):
+                loop_rows.append(n)
+                padded = next(s for s in self.graph_sizes if s >= n)
+                loop = int(done[0]) if (done == done[0]).all() else torch.from_numpy(done).to(device)
+                self.g_block_table[:n] = self.fold_tables((self.g_base_table[:n],), loop)[0]
+                self.g_slots[0, :n] = self.fold_slots(self.g_base_slots[0, :n], loop)
+                if rows_changed:
+                    bound = torch.from_numpy((position_np[row_req] + row_index + 1).astype(np.int32))
+                    self.graph_attn(n, padded, bound)
+                    rows_changed = False
+                self.loop_graphs[0, padded].replay()
+                done = done + 1
+            for r, i, d in zip(row_req, row_index, done):
+                self.pipe_depths[int(slot_np[r])][i] = int(d)
+
+            # Tokens that have just done their first loops propose the next token.
+            proposing = np.flatnonzero(done == per_substep)
+            if len(proposing):
+                rows = torch.from_numpy(proposing).to(device)
+                proposed = model.compute_logits(model.loop_graph_output(state, rows)).argmax(-1)
+                req_dev, index_dev = torch.from_numpy(row_req[proposing]).to(device), torch.from_numpy(row_index[proposing]).to(device)
+                self.pipe_candidate[slot[req_dev], index_dev] = proposed
+            # Tokens that have done all loops leave the buffers: the oldest one of a
+            # request is its output, a later one waits in the kept state.
+            finished = done >= total
+            if finished.any():
+                rows = torch.from_numpy(np.flatnonzero(finished)).to(device)
+                req_dev, index_dev = torch.from_numpy(row_req[finished]).to(device), torch.from_numpy(row_index[finished]).to(device)
+                for name, buffer in state.items():
+                    self.pipe_state[name][slot[req_dev], index_dev] = buffer[rows]
+                heads = finished & (row_index == 0)
+                if heads.any():
+                    emit(torch.from_numpy(row_req[heads]).to(device), model.loop_graph_output(state, torch.from_numpy(np.flatnonzero(heads)).to(device)))
+                keep = np.flatnonzero(~finished)
+                keep_rows = torch.from_numpy(keep).to(device)
+                n = len(keep)
+                for buffer in buffers:
+                    buffer[:n] = buffer[keep_rows]
+                self.g_base_slots[0, :n] = self.g_base_slots[0, keep_rows]
+                # `proposing` rows are never `finished` rows unless spec_loops == total, which is excluded.
+                new_of_old = np.full(len(done), -1, dtype=np.int64)
+                new_of_old[keep] = np.arange(n)
+                proposing = new_of_old[proposing]
+                row_req, row_index, done = row_req[keep], row_index[keep], done[keep]
+                rows_changed = True
+            # The proposals join as new tokens, if the request has room for one more.
+            joining = [
+                (k, row)
+                for k, row in enumerate(proposing)
+                if len(self.pipe_depths[int(slot_np[row_req[row]])]) == row_index[row] + 1 < width
+                and position_np[row_req[row]] + row_index[row] + 1 < max_position
+            ]
+            if joining:
+                picks = torch.tensor([k for k, _ in joining], device=device)
+                reqs = np.array([row_req[row] for _, row in joining], dtype=np.int64)
+                indexes = np.array([row_index[row] + 1 for _, row in joining], dtype=np.int64)
+                tokens = proposed[picks]
+                self.pipe_token[slot[torch.from_numpy(reqs).to(device)], torch.from_numpy(indexes).to(device)] = tokens
+                place(torch.arange(n, n + len(joining), device=device), reqs, indexes, new_tokens=tokens)
+                self.g_ctl[n : n + len(joining)] = self.full_depth_row
+                for r in reqs:
+                    self.pipe_depths[int(slot_np[r])].append(0)
+                row_req, row_index = np.concatenate([row_req, reqs]), np.concatenate([row_index, indexes])
+                done = np.concatenate([done, np.zeros(len(joining), dtype=np.int64)])
+                n += len(joining)
+                rows_changed = True
+
+        # Keep the state of the tokens still in flight for the next step.
+        if n:
+            req_dev, index_dev = torch.from_numpy(row_req).to(device), torch.from_numpy(row_index).to(device)
+            for name, buffer in state.items():
+                self.pipe_state[name][slot[req_dev], index_dev] = buffer[:n]
+        depth = torch.zeros(positions.shape[0], dtype=torch.float32, device=device)
+        depth[first_row] = float(total)
+        return output, depth, loop_rows, substeps
+
+    def row_done(self, reqs, indexes, slot_np):
+        """Loops done by the tokens (request, index), from the host record."""
+        return np.array([self.pipe_depths[int(slot_np[r])][i] for r, i in zip(reqs, indexes)], dtype=np.int64)
+
+    def spec_lookup(self, input_ids, positions):
+        """For a step that verifies proposals: which rows can start from the
+        state `draft` kept. A row qualifies if `draft` ran on the same token
+        at the same position for its request, and every earlier row of the
+        request in this step qualifies too (the kept state was computed with
+        exactly those tokens before it). Returns None if no row qualifies,
+        else (rows, their request slots, their draft passes, a host array with
+        True for every row of the step that qualifies). Needs the folded KV
+        layout: such rows start at a later loop than the others.
+        """
+        if not (self.spec_drafts and self.fold):
+            return None
+        input_batch = self.attn_args[0]
+        num_reqs = input_batch.num_reqs
+        starts = input_batch.query_start_loc_np[: num_reqs + 1]
+        tokens_per_req = np.diff(starts)
+        req_of_token = np.repeat(np.arange(num_reqs), tokens_per_req)
+        index_in_req = np.arange(int(starts[-1])) - starts[req_of_token]
+        candidate = index_in_req < self.spec_drafts
+        rows = torch.from_numpy(np.flatnonzero(candidate)).to(self.device)
+        slot = input_batch.idx_mapping[:num_reqs][torch.from_numpy(req_of_token[candidate]).to(self.device)]
+        passes = torch.from_numpy(index_in_req[candidate]).to(self.device)
+        same = (self.spec_position[slot, passes] == positions[rows]) & (self.spec_token[slot, passes] == input_ids[rows])
+        match = np.zeros(len(index_in_req), dtype=bool)
+        match[candidate] = same.cpu().numpy()  # host waits for the GPU here
+        for r in range(num_reqs):  # within a request, stop at the first row that does not match
+            ok = True
+            for row in range(starts[r], starts[r + 1]):
+                ok = ok and match[row]
+                match[row] = ok
+        if not match.any():
+            return None
+        keep = torch.from_numpy(match[candidate]).to(self.device)
+        return rows[keep], slot[keep], passes[keep], match
 
     def postprocess_state(self, idx_mapping, num_sampled, num_computed_tokens=None):
         super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
@@ -550,7 +1366,10 @@ class LoopedModelState(DefaultModelState):
             return  # a step that sampled nothing
         depths = self.model.last_exit_depth[logits_indices].tolist()
         sampled = num_sampled.tolist()
+        self.step_count += 1
         with open(self.trace_path, "a") as f:
             for i, req_id in enumerate(req_ids):
-                if sampled[i] > 0:
-                    f.write(json.dumps({"req_id": req_id, "depth": int(depths[cu_num_logits[i]])}) + "\n")
+                # With speculative decoding a request can commit several tokens in a step.
+                for k in range(sampled[i]):
+                    line = {"req_id": req_id, "depth": int(depths[cu_num_logits[i] + k]), "step": self.step_count}
+                    f.write(json.dumps(line) + "\n")

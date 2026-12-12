@@ -1,0 +1,1 @@
+{"hf_overrides": {}, "llm_kwargs": {}, "dtype": "bfloat16", "rows": [{"chunk": 128, "prompts": 1, "prompt_tokens": 2048, "decode_requests": 0, "seconds": 0.3118181340396404, "seconds_runs": [0.3118181340396404, 0.3170938305556774, 0.3098084554076195], "first_tokens": [18809]}]}
