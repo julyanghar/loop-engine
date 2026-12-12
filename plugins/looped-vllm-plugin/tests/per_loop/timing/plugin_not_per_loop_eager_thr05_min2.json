@@ -1,0 +1,1 @@
+{"source_log": "bench_eagerall_thr05", "dtype": "bfloat16", "rows": [{"batch": 1, "seconds": 8.636744413524866, "ms_per_step": 33.73728286533151}, {"batch": 8, "seconds": 8.032821964472532, "ms_per_step": 31.37821079872083}, {"batch": 32, "seconds": 9.009001694619656, "ms_per_step": 35.19141286960803}]}

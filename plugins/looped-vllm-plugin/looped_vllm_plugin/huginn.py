@@ -29,6 +29,7 @@ from torch import nn
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.sequence import IntermediateTensors
 
@@ -109,7 +110,7 @@ class HuginnAttention(nn.Module):
             # A token that exited keeps writing the K/V of its exit round into
             # the KV of every later round (see LoopExitState in ouro.py).
             previous = exit_state.kv[exit_slot]
-            if previous is not None:
+            if previous is not None and exit_state.done is not None:
                 done = exit_state.done.unsqueeze(-1)
                 k = torch.where(done, previous[0], k)
                 v = torch.where(done, previous[1], v)
@@ -315,8 +316,64 @@ class HuginnForCausalLM(nn.Module):
             "default_threshold": -1.0,
             "default_min_loops": 1,
             "threshold_range": (0.0, float("inf")),
+            # a relative change is never negative
+            "gate_active": lambda threshold: threshold > 0.0,
         }
         self.last_exit_depth: torch.Tensor | None = None
+        # hf_overrides {"loop_compact": true}: run the rounds one at a time and
+        # drop tokens that have exited from the later rounds, so early exit
+        # saves compute (see forward_compact). Eager mode only for now.
+        self.loop_compact = bool(getattr(config, "loop_compact", False))
+        self.loop_state = None  # set by LoopedModelState
+        # Number of tokens computed in each round of the last step.
+        self.last_loop_rows: list[int] = []
+        # hf_overrides {"loop_graphs": true} (with loop_compact): steps made of
+        # one-token requests run every core round as a CUDA graph (see
+        # LoopedModelState.run_graph_step and loop_graph_run below). The
+        # prelude and the coda still run eagerly on the whole step.
+        self.loop_graphs = bool(getattr(config, "loop_graphs", False))
+
+    def loop_graph_state(self, num_rows: int, device) -> dict[str, torch.Tensor]:
+        """Static per-row buffers the per-round CUDA graphs read and update."""
+        dtype = next(self.parameters()).dtype
+        width = self.config.n_embd
+        return {
+            "x": torch.zeros(num_rows, width, dtype=dtype, device=device),
+            "e": torch.zeros(num_rows, width, dtype=dtype, device=device),
+            "pending": torch.zeros(num_rows, dtype=torch.bool, device=device),
+        }
+
+    def loop_graph_kv(self):
+        """[core block][round] -> the Attention module holding that round's KV."""
+        return [list(block.attn.kv_attn) for block in self.transformer.core_block]
+
+    def loop_graph_run(self, r, n, state, positions, ctl, exit_out, kv_stage) -> None:
+        """One core round on the first n rows of the static buffers, the same
+        arithmetic as one iteration of forward_compact. Captured as a CUDA
+        graph for every (round, n)."""
+        model = self.transformer
+        cos = model.rope_cos[positions[:n]].unsqueeze(1)
+        sin = model.rope_sin[positions[:n]].unsqueeze(1)
+        recorder = LoopExitState(None, len(model.core_block))
+        previous = state["x"][:n]
+        x = model.adapter(torch.cat([previous, state["e"][:n]], dim=-1))
+        for j, block in enumerate(model.core_block):
+            x = block(x, cos, sin, r, recorder, j)
+        current = x.float()
+        change = (current - previous.float()).norm(dim=-1) / current.norm(dim=-1).clamp_min(1e-9)
+        threshold, min_loops, max_loops = ctl[:n].unbind(-1)
+        loops_done = r + 1
+        reached = (change < threshold) & (min_loops <= loops_done)
+        if model.exit_delay:
+            pending = state["pending"][:n]
+            exit_out[:n].copy_((max_loops <= loops_done) | pending)
+            pending.copy_(reached)
+        else:
+            exit_out[:n].copy_((max_loops <= loops_done) | reached)
+        state["x"][:n].copy_(x)
+        for (key_stage, value_stage), (key, value) in zip(kv_stage, recorder.kv):
+            key_stage[:n].copy_(key)
+            value_stage[:n].copy_(value)
 
     def get_model_state_cls(self):
         if self.loop_control:
@@ -340,10 +397,119 @@ class HuginnForCausalLM(nn.Module):
     ) -> torch.Tensor:
         if loop_ctl is None:
             return self.transformer(input_ids, positions, intermediate_tensors, inputs_embeds)
+        if self.loop_compact:
+            return self.forward_compact(input_ids, positions, inputs_embeds, loop_ctl)
         hidden_states, self.last_exit_depth = self.transformer(
             input_ids, positions, intermediate_tensors, inputs_embeds, loop_ctl
         )
         return hidden_states
+
+    def forward_compact(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
+        loop_ctl: torch.Tensor,
+    ) -> torch.Tensor:
+        """Per-round execution without refill (same idea as
+        OuroForCausalLM.forward_compact). Same result as
+        HuginnModel.core_with_exit, but a token that has exited is not computed
+        in the later rounds. The prelude and the coda run on every token; only
+        the core rounds run on the tokens that are still looping. When a token
+        exits, the K/V of its exit round is written into the KV of all later
+        rounds.
+        """
+        model = self.transformer
+        if inputs_embeds is None:
+            inputs_embeds = model.embed_input_ids(input_ids)
+        e = inputs_embeds * model.emb_scale
+        all_cos = model.rope_cos[positions].unsqueeze(1)
+        all_sin = model.rope_sin[positions].unsqueeze(1)
+        for block in model.prelude:
+            e = block(e, all_cos, all_sin, 0)
+
+        num_tokens = e.shape[0]
+        if self.loop_state.graph_step_ok(num_tokens):
+
+            def fill_state(state, n):
+                state["e"][:n] = e
+                state["x"][:n] = model.initial_state(e)
+                state["pending"][:n] = False
+
+            x, self.last_exit_depth, self.last_loop_rows = self.loop_state.run_graph_step(
+                positions, loop_ctl, fill_state, lambda state, rows: state["x"][rows]
+            )
+            self.loop_state.log_loop_rows(self.last_loop_rows, on_graphs=True)
+            x = model.ln_f(x)
+            for block in model.coda:
+                x = block(x, all_cos, all_sin, 0)
+            return model.ln_f(x)
+
+        threshold, min_loops, max_loops = loop_ctl.unbind(-1)
+        total_loops = model.num_steps
+        # x, e, cos, sin below hold the rows of `active` only.
+        active = torch.arange(num_tokens, device=e.device)  # tokens still looping
+        x = model.initial_state(e)
+        cos, sin = all_cos, all_sin
+        pending = torch.zeros(num_tokens, dtype=torch.bool, device=e.device)
+        depth = torch.zeros_like(threshold)
+        output = torch.zeros_like(x)
+        self.last_loop_rows = []
+
+        context = get_forward_context()
+        full_metadata, full_slots = context.attn_metadata, context.slot_mapping
+        try:
+            for r in range(total_loops):
+                self.last_loop_rows.append(int(active.numel()))
+                recorder = LoopExitState(None, len(model.core_block))
+                previous = x
+                x = model.adapter(torch.cat([x, e], dim=-1))
+                for j, block in enumerate(model.core_block):
+                    x = block(x, cos, sin, r, recorder, j)
+                current = x.float()
+                change = (current - previous.float()).norm(dim=-1) / current.norm(dim=-1).clamp_min(1e-9)
+                loops_done = r + 1
+                reached = (change < threshold[active]) & (min_loops[active] <= loops_done)
+                if model.exit_delay:
+                    by_gate = pending[active]
+                    pending[active] = reached
+                else:
+                    by_gate = reached
+                exit_now = (max_loops[active] <= loops_done) | by_gate
+                exit_rows = exit_now.nonzero().squeeze(-1)  # host waits for the GPU here
+                if exit_rows.numel() == 0:
+                    continue
+
+                exit_tokens = active[exit_rows]
+                output[exit_tokens] = x[exit_rows]
+                depth[exit_tokens] = float(loops_done)
+                for j, block in enumerate(model.core_block):
+                    key, value = recorder.kv[j]
+                    key, value = key[exit_rows], value[exit_rows]
+                    for later_r in range(loops_done, total_loops):
+                        later = block.attn.kv_attn[later_r]
+                        later.impl.do_kv_cache_update(
+                            later,
+                            key.view(-1, later.num_kv_heads, later.head_size),
+                            value.view(-1, later.num_kv_heads, later.head_size_v),
+                            later.kv_cache,
+                            full_slots[later.layer_name][exit_tokens],
+                        )
+                keep = ~exit_now
+                active = active[keep]
+                x, e, cos, sin = x[keep], e[keep], cos[keep], sin[keep]
+                if active.numel() == 0:
+                    break
+                context.attn_metadata, context.slot_mapping = self.loop_state.loop_attn(active, 0)
+        finally:
+            context.attn_metadata, context.slot_mapping = full_metadata, full_slots
+
+        self.last_exit_depth = depth
+        self.loop_state.log_loop_rows(self.last_loop_rows)
+        x = model.ln_f(output)
+        for block in model.coda:
+            x = block(x, all_cos, all_sin, 0)
+        return model.ln_f(x)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.lm_head(hidden_states)

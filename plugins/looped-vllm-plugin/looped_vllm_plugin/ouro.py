@@ -26,6 +26,7 @@
 # limitations under the License.
 """Inference-only Ouro model compatible with HuggingFace weights."""
 
+import dataclasses
 from collections.abc import Iterable
 from typing import Any
 
@@ -56,6 +57,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
+from vllm.forward_context import get_forward_context
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionType
 
@@ -79,9 +81,50 @@ class LoopExitState:
     KV of the last loop it ran).
     """
 
-    def __init__(self, done: torch.Tensor, num_layers: int) -> None:
+    def __init__(self, done: torch.Tensor | None, num_layers: int) -> None:
+        # done=None: only record each layer's K/V (per-loop execution drops
+        # exited tokens from the batch instead of substituting their K/V).
         self.done = done
         self.kv: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * num_layers
+
+
+class FoldedAttention(Attention):
+    """vLLM's Attention, with room in every KV block for the K/V of all loops.
+
+    vLLM gives each Attention module one KV tensor and addresses all of them
+    with the same block ids. With one module per (layer, loop), one attention
+    call can only serve rows that are in the same loop. This module holds all
+    loops of one layer: it asks vLLM for `num_loops` times the bytes per block
+    and views what it gets as `num_loops` times as many blocks, so that vLLM's
+    block b is this module's blocks b * num_loops + d for the loops d = 0, 1,
+    ... . The loop a row is in is then an offset in its block table and in its
+    slot mapping (LoopedModelState.fold_tables / fold_slots), not a choice of
+    tensor.
+
+    Needs a KV layout in which a layer's blocks lie one after the other with
+    the head axis outermost inside a block: VLLM_KV_CACHE_LAYOUT=LBHNC.
+    """
+
+    def __init__(self, *args, num_loops: int, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.num_loops = num_loops
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        config = super().get_kv_cache_config(vllm_config)
+        spec = dataclasses.replace(config.spec, num_kv_heads=config.spec.num_kv_heads * self.num_loops)
+        return dataclasses.replace(config, spec=spec)
+
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        if kv_cache.dim() != 4:
+            self.kv_cache = kv_cache  # not allocated yet
+            return
+        blocks, heads, block_size, width = kv_cache.shape  # vLLM's view: [B, H, N, C]
+        if not kv_cache.is_contiguous():
+            raise ValueError(
+                "loop_kv_layout=folded needs each layer's KV blocks to be contiguous "
+                "with heads outermost in a block: set VLLM_KV_CACHE_LAYOUT=LBHNC"
+            )
+        self.kv_cache = kv_cache.view(blocks * self.num_loops, heads // self.num_loops, block_size, width)
 
 
 class OuroMLP(nn.Module):
@@ -190,12 +233,19 @@ class OuroAttention(nn.Module):
         #   "per_loop" (default): every loop has its own KV for each layer.
         #   "shared": all loops read and overwrite one KV per layer, so a token
         #             attends to the KV of the last loop each earlier token ran.
+        #   "folded": the same contents as "per_loop", stored in one module per
+        #             layer (FoldedAttention). Only with per-loop execution.
         kv_layout = getattr(config, "loop_kv_layout", "per_loop")
-        if kv_layout not in ("per_loop", "shared"):
-            raise ValueError(f"loop_kv_layout must be per_loop or shared, got {kv_layout!r}")
+        if kv_layout not in ("per_loop", "shared", "folded"):
+            raise ValueError(f"loop_kv_layout must be per_loop, shared or folded, got {kv_layout!r}")
         self.shared_kv = kv_layout == "shared"
+        self.folded_kv = kv_layout == "folded"
+        self.one_kv_module = self.shared_kv or self.folded_kv
+        attention_cls, extra = Attention, {}
+        if self.folded_kv:
+            attention_cls, extra = FoldedAttention, {"num_loops": total_ut_steps}
         self.attn = nn.ModuleList()
-        for ut_step in range(1 if self.shared_kv else total_ut_steps):
+        for ut_step in range(1 if self.one_kv_module else total_ut_steps):
             base_layer_idx = extract_layer_index(prefix)
             unique_layer_idx = ut_step * total_layers + base_layer_idx
 
@@ -204,7 +254,7 @@ class OuroAttention(nn.Module):
             )
 
             self.attn.append(
-                Attention(
+                attention_cls(
                     self.num_heads,
                     self.head_dim,
                     self.scaling,
@@ -219,6 +269,7 @@ class OuroAttention(nn.Module):
                     }
                     if dual_chunk_attention_config
                     else {},
+                    **extra,
                 )
             )
 
@@ -234,12 +285,12 @@ class OuroAttention(nn.Module):
         q, k = self.rotary_emb(positions, q, k)
         if exit_state is not None:
             previous = exit_state.kv[self.layer_idx]
-            if previous is not None:
+            if previous is not None and exit_state.done is not None:
                 done = exit_state.done.unsqueeze(-1)
                 k = torch.where(done, previous[0], k)
                 v = torch.where(done, previous[1], v)
             exit_state.kv[self.layer_idx] = (k, v)
-        attn_output = self.attn[0 if self.shared_kv else current_ut](q, k, v)
+        attn_output = self.attn[0 if self.one_kv_module else current_ut](q, k, v)
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -615,9 +666,25 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
             "default_threshold": 1.0,
             "default_min_loops": 2,
             "threshold_range": (0.0, 1.0),
+            "gate_active": lambda threshold: threshold < 1.0,
         }
         # Exit depth of every token of the last step; read by LoopedModelState.
         self.last_exit_depth: torch.Tensor | None = None
+        # hf_overrides {"loop_compact": true}: run the loops one at a time and
+        # drop tokens that have exited from the later loops, so early exit
+        # saves compute (see forward_compact). Eager mode only for now.
+        self.loop_compact = bool(getattr(config, "loop_compact", False))
+        self.loop_state = None  # set by LoopedModelState
+        # Number of tokens computed in each loop of the last step.
+        self.last_loop_rows: list[int] = []
+        # hf_overrides {"loop_graphs": true} (with loop_compact): steps made of
+        # one-token requests run every loop as a CUDA graph (see
+        # LoopedModelState.run_graph_step and loop_graph_run below).
+        self.loop_graphs = bool(getattr(config, "loop_graphs", False))
+        # "per_loop", "shared" or "folded" (see OuroAttention).
+        self.loop_kv_layout = getattr(config, "loop_kv_layout", "per_loop")
+        if self.loop_kv_layout == "folded" and not self.loop_compact:
+            raise ValueError("loop_kv_layout=folded needs loop_compact=true")
 
     def get_model_state_cls(self):
         if self.loop_control:
@@ -631,6 +698,66 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
+    def loop_graph_state(self, num_rows: int, device) -> dict[str, torch.Tensor]:
+        """Static per-row buffers the per-loop CUDA graphs read and update."""
+        dtype = next(self.parameters()).dtype
+        return {
+            "hidden": torch.zeros(num_rows, self.config.hidden_size, dtype=dtype, device=device),
+            "remaining": torch.ones(num_rows, dtype=torch.float32, device=device),
+            "pending": torch.zeros(num_rows, dtype=torch.bool, device=device),
+            "depth": torch.zeros(num_rows, dtype=torch.float32, device=device),  # loops done so far
+        }
+
+    def loop_graph_kv(self):
+        """[layer][loop] -> the Attention module holding that loop's KV of the
+        layer (one module per layer with the folded layout); None when all
+        loops share one KV."""
+        layers = self.model.layers[self.model.start_layer : self.model.end_layer]
+        if layers[0].self_attn.shared_kv:
+            return None
+        return [list(layer.self_attn.attn) for layer in layers]
+
+    def loop_graph_run(self, current_ut, n, state, positions, ctl, exit_out, kv_stage) -> None:
+        """One loop on the first n rows of the static buffers, the same
+        arithmetic as one iteration of forward_compact. Captured as a CUDA
+        graph for every (loop, n), so nothing here may depend on the data:
+        the state is updated in place, the exit decisions go to exit_out and
+        each layer's K/V to kv_stage (None with a shared KV). How many loops a
+        row has done is read from the state, not from current_ut, which only
+        selects the KV module: with one KV module per layer the same graph
+        serves every loop."""
+        model = self.model
+        layers = model.layers[model.start_layer : model.end_layer]
+        recorder = LoopExitState(None, len(model.layers))
+        hidden = state["hidden"][:n]
+        residual = None
+        for layer in layers:
+            hidden, residual = layer(positions[:n], hidden, current_ut, residual, recorder)
+        hidden, _ = model.norm(hidden, residual)
+
+        threshold, min_loops, max_loops = ctl[:n].unbind(-1)
+        gate, _ = model.early_exit_gate(hidden)
+        left = state["remaining"][:n] * (1.0 - torch.sigmoid(gate.squeeze(-1).float()))
+        loops_done = state["depth"][:n] + 1.0
+        reached = (threshold < 1.0) & (1.0 - left >= threshold)
+        pending = state["pending"][:n]
+        if model.exit_gate_type == "lookahead":
+            exit_out[:n].copy_((max_loops <= loops_done) | pending)
+            pending.copy_(reached & (min_loops <= loops_done + 1))
+        elif model.exit_delay:
+            exit_out[:n].copy_((max_loops <= loops_done) | pending)
+            pending.copy_(reached & (min_loops <= loops_done))
+        else:
+            exit_out[:n].copy_((max_loops <= loops_done) | (reached & (min_loops <= loops_done)))
+        state["remaining"][:n].copy_(left)
+        state["depth"][:n].copy_(loops_done)
+        state["hidden"][:n].copy_(hidden)
+        if kv_stage is not None:
+            for layer, (key_stage, value_stage) in zip(layers, kv_stage):
+                key, value = recorder.kv[layer.self_attn.layer_idx]
+                key_stage[:n].copy_(key)
+                value_stage[:n].copy_(value)
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -641,10 +768,128 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
     ) -> torch.Tensor | IntermediateTensors:
         if loop_ctl is None:
             return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+        if self.loop_compact:
+            return self.forward_compact(input_ids, positions, inputs_embeds, loop_ctl)
         hidden_states, self.last_exit_depth = self.model(
             input_ids, positions, intermediate_tensors, inputs_embeds, loop_ctl
         )
         return hidden_states
+
+    def forward_compact(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
+        loop_ctl: torch.Tensor,
+    ) -> torch.Tensor:
+        """Per-loop execution without refill. Same result as
+        OuroModel.forward_with_exit, but a token that has exited is not
+        computed in the later loops:
+
+        - after each loop the exit decisions are read back to the host and the
+          exited tokens are removed from the batch;
+        - the attention metadata is rebuilt for the tokens that remain;
+        - with one KV per loop, the K/V of the exit loop is written into the
+          KV of the later loops at the moment a token exits (what the later
+          loops would have stored for it).
+
+        Every decode request still advances by one token per engine step; the
+        step ends when its last token has exited.
+        """
+        model = self.model
+        hidden = inputs_embeds if inputs_embeds is not None else model.embed_input_ids(input_ids)
+        num_tokens = hidden.shape[0]
+        if self.loop_state.graph_step_ok(num_tokens):
+
+            def fill_state(state, n):
+                state["hidden"][:n] = hidden
+                state["remaining"][:n] = 1.0
+                state["pending"][:n] = False
+                state["depth"][:n] = 0.0
+
+            output, self.last_exit_depth, self.last_loop_rows = self.loop_state.run_graph_step(
+                positions, loop_ctl, fill_state, lambda state, rows: state["hidden"][rows]
+            )
+            self.loop_state.log_loop_rows(self.last_loop_rows, on_graphs=True)
+            return output
+
+        threshold, min_loops, max_loops = loop_ctl.unbind(-1)
+        layers = model.layers[model.start_layer : model.end_layer]
+        total_loops = model.total_ut_steps
+        lookahead = model.exit_gate_type == "lookahead"
+        shared_kv = layers[0].self_attn.shared_kv
+        folded_kv = layers[0].self_attn.folded_kv
+
+        active = torch.arange(num_tokens, device=hidden.device)  # tokens still looping
+        remaining = torch.ones_like(threshold)
+        pending = torch.zeros(num_tokens, dtype=torch.bool, device=hidden.device)
+        depth = torch.zeros_like(threshold)
+        output = torch.zeros_like(hidden)
+        self.last_loop_rows = []
+
+        context = get_forward_context()
+        full_metadata, full_slots = context.attn_metadata, context.slot_mapping
+        try:
+            for current_ut in range(total_loops):
+                self.last_loop_rows.append(int(active.numel()))
+                if folded_kv and full_metadata is not None:
+                    # The loop is an offset in the block tables: new metadata for every loop.
+                    context.attn_metadata, context.slot_mapping = self.loop_state.loop_attn(active, current_ut)
+                recorder = LoopExitState(None, len(model.layers))
+                active_positions = positions[active]
+                residual = None
+                for layer in layers:
+                    hidden, residual = layer(active_positions, hidden, current_ut, residual, recorder)
+                hidden, _ = model.norm(hidden, residual)
+
+                gate, _ = model.early_exit_gate(hidden)
+                left = remaining[active] * (1.0 - torch.sigmoid(gate.squeeze(-1).float()))
+                remaining[active] = left
+                loops_done = current_ut + 1
+                reached = (threshold[active] < 1.0) & (1.0 - left >= threshold[active])
+                if lookahead:
+                    by_gate = pending[active]
+                    pending[active] = reached & (min_loops[active] <= loops_done + 1)
+                elif model.exit_delay:
+                    by_gate = pending[active]
+                    pending[active] = reached & (min_loops[active] <= loops_done)
+                else:
+                    by_gate = reached & (min_loops[active] <= loops_done)
+                exit_now = (max_loops[active] <= loops_done) | by_gate
+                exit_rows = exit_now.nonzero().squeeze(-1)  # host waits for the GPU here
+                if exit_rows.numel() == 0:
+                    continue
+
+                exit_tokens = active[exit_rows]
+                output[exit_tokens] = hidden[exit_rows]
+                depth[exit_tokens] = float(loops_done)
+                if not shared_kv:
+                    for layer in layers:
+                        attention = layer.self_attn
+                        key, value = recorder.kv[attention.layer_idx]
+                        key, value = key[exit_rows], value[exit_rows]
+                        for later_ut in range(loops_done, total_loops):
+                            later = attention.attn[0 if folded_kv else later_ut]
+                            later.impl.do_kv_cache_update(
+                                later,
+                                key.view(-1, later.num_kv_heads, later.head_size),
+                                value.view(-1, later.num_kv_heads, later.head_size_v),
+                                later.kv_cache,
+                                self.loop_state.fold_slots(full_slots[later.layer_name][exit_tokens], later_ut),
+                            )
+                keep = ~exit_now
+                active = active[keep]
+                hidden = hidden[keep]
+                if active.numel() == 0:
+                    break
+                if not folded_kv:
+                    context.attn_metadata, context.slot_mapping = self.loop_state.loop_attn(active, 0)
+        finally:
+            context.attn_metadata, context.slot_mapping = full_metadata, full_slots
+
+        self.last_exit_depth = depth
+        self.loop_state.log_loop_rows(self.last_loop_rows)
+        return output
 
     def compute_logits(
         self,
