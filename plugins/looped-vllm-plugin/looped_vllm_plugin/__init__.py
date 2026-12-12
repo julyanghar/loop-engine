@@ -1,4 +1,4 @@
-"""vLLM general plugin: registers two looped language models that vLLM 0.34
+"""vLLM general plugin: registers looped language models that vLLM 0.35.0
 does not ship (Ouro was removed after 0.26; Huginn was never in vLLM).
 
 vLLM calls `register()` in every process (API server, engine core, workers)

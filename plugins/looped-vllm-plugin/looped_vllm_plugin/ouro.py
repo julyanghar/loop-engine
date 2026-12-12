@@ -168,7 +168,6 @@ class OuroAttention(nn.Module):
             self.head_dim,
             max_position=max_position,
             rope_parameters=config.rope_parameters,
-            dual_chunk_attention_config=dual_chunk_attention_config,
         )
         self.attn = nn.ModuleList()
         for ut_step in range(total_ut_steps):
@@ -225,6 +224,11 @@ class OuroDecoderLayer(nn.Module):
         dual_chunk_attention_config = getattr(
             config, "dual_chunk_attention_config", None
         )
+        if dual_chunk_attention_config:
+            # vLLM 0.35.0 removed dual chunk attention (get_rope no longer takes it).
+            raise NotImplementedError(
+                "dual_chunk_attention_config is not supported on vLLM 0.35.0"
+            )
 
         if getattr(config, "is_causal", True):
             attn_type = AttentionType.DECODER

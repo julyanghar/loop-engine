@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "looped-vllm-plugin"
 version = "0.1.0"
-description = "Ouro and Huginn looped language models for vLLM 0.34"
+description = "Looped language models (Ouro, Huginn, MoE-Ouro, Loopie) for vLLM 0.35.0"
 
 [project.entry-points."vllm.general_plugins"]
 looped_models = "looped_vllm_plugin:register"

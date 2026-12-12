@@ -15,17 +15,17 @@
 
 ## 现在的状态
 
-第一个提交只是把已有的两个 vLLM 插件原样拷进来，两个分支此时相同。
+两个分支目前相同，还没有开始做优化版。
 
-| 目录 | 内容 | 原来对应的 vLLM 版本 |
+| 目录 | 内容 | 在 0.35.0 上的状态 |
 |---|---|---|
-| `plugins/looped-vllm-plugin/` | Ouro、Huginn、MoE-Ouro、Loopie 的模型实现，Ouro 的流水并行（PP）版本；和 HF 参考实现逐 token 比的测试；decode 计时脚本 | 0.34.0 |
-| `plugins/inkling-pp-plugin/` | 给 Inkling 2 Mini 加 PP 支持 | 0.34.1rc1.dev346（nightly） |
+| `plugins/looped-vllm-plugin/` | Ouro、Huginn、MoE-Ouro、Loopie 的模型实现，Ouro 的流水并行（PP）版本；和 HF 参考实现逐 token 比的测试；decode 计时脚本 | 已搬到 0.35.0。Ouro 和 Huginn 单卡 float32 下和 HF 逐 token 相同（各 512 / 512）。MoE-Ouro、Loopie、多卡（TP、PP 两段以上）、计时脚本还没跑。细节见[插件的 README](plugins/looped-vllm-plugin/README.md) |
+| `plugins/inkling-pp-plugin/` | 给 Inkling 2 Mini 加 PP 支持 | 还没搬。原来是为 0.34.1rc1.dev346（nightly）写的；0.35.0 自带的 Inkling 类支不支持 PP 还没核对 |
 
-这些代码还没有搬到 0.35.0。各插件自己的 README 和脚本里的版本号、路径都是原样的，搬的时候再改。
+环境：Python 3.12，`uv pip install vllm==0.35.0 --torch-backend=auto`，再以可编辑方式装上面的插件。
 
 ## 接下来
 
-1. 把插件搬到 vLLM 0.35.0，重跑和 HF 逐 token 比的测试。
+1. 把其余模型（MoE-Ouro、Loopie、Inkling 2 Mini）搬到 0.35.0 并验收。
 2. 移植版：vLLM 自带的部署方式（独立副本、TP、PP、PD）在 looped 模型上逐项验收；再搬公开 looped 引擎的功能（提前退出、按轮组批的 decode、自投机等）。
 3. 从 `baseline` 继续做 `main`。
