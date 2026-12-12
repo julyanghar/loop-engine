@@ -45,3 +45,7 @@ def register():
     from .fi_plan_fix import install as install_fi_plan_fix
 
     install_fi_plan_fix()
+    # LOOPED_DBO_PROBE=1: print which steps vLLM 0.35.0's dual batch overlap really split (see dbo_probe.py).
+    from .dbo_probe import install as install_dbo_probe
+
+    install_dbo_probe()

@@ -19,7 +19,7 @@
 
 | 目录 | 内容 | 在 0.35.0 上的状态 |
 |---|---|---|
-| `plugins/looped-vllm-plugin/` | Ouro、Huginn、MoE-Ouro、Loopie 的模型实现，Ouro 的流水并行（PP）版本；和 HF 参考实现逐 token 比的测试；decode 计时脚本 | 已搬到 0.35.0。Ouro 和 Huginn 单卡 float32 下和 HF 逐 token 相同（各 512 / 512）。MoE-Ouro、Loopie、多卡（TP、PP 两段以上）、计时脚本还没跑。细节见[插件的 README](plugins/looped-vllm-plugin/README.md) |
+| `plugins/looped-vllm-plugin/` | Ouro、Huginn、MoE-Ouro、Loopie 的模型实现，Ouro 的流水并行（PP）版本；和 HF 参考实现逐 token 比的测试；decode 计时脚本 | 已搬到 0.35.0。Ouro 和 Huginn 单卡 float32 下和 HF 逐 token 相同（各 512 / 512）。Ouro 的 TP=2、TP=2 开 DBO、PP=2 在 float32 下也和 HF 逐 token 相同（各 640 / 640）。MoE-Ouro、Loopie、Huginn 的多卡、仓库里的计时脚本还没跑。细节见[插件的 README](plugins/looped-vllm-plugin/README.md) |
 | `plugins/inkling-pp-plugin/` | 给 Inkling 2 Mini 加 PP 支持 | 还没搬。原来是为 0.34.1rc1.dev346（nightly）写的；0.35.0 自带的 Inkling 类支不支持 PP 还没核对 |
 
 环境：Python 3.12，`uv pip install vllm==0.35.0 --torch-backend=auto`，再以可编辑方式装上面的插件。
