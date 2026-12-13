@@ -39,9 +39,13 @@ by vLLM's sampler as proposals (LoopedModelState.run_chain_step). It needs
 num_speculative_tokens >= (loops / draft_loops) * (chain_k + 1) - 1 (27 for
 Ouro), for the KV of the positions in flight.
 
-Needs hf_overrides loop_control, loop_compact and loop_graphs. Greedy
-proposals only; in block mode requests may not set their own loop limits or
-exit threshold (verification is at full depth).
+Needs hf_overrides loop_control, loop_compact and loop_graphs. Block mode
+proposes the most likely token unless the speculative config sets
+draft_sample_method="probabilistic" (then drafts are sampled at the request's
+temperature and vLLM's rejection sampler verifies them); in block mode
+requests may not set their own loop limits or exit threshold (verification is
+at full depth). Pipeline mode accepts exit_threshold, min_loops and max_loops
+but not loops or exit_trace; chain mode accepts no loop settings.
 """
 import torch
 
