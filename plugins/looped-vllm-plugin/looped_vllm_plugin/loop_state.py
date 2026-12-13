@@ -68,6 +68,10 @@ Refill (speculator_options {"mode": "refill"}): per-loop execution in which a
 request whose token has exited starts its next token at once instead of waiting
 for the other requests of the step; see `run_refill_step`.
 
+Chain mode (speculator_options {"mode": "chain"}): CopyLoop's grouped lookup
+chains, a pipeline whose units are a token plus tokens copied from the context;
+see `run_chain_step`.
+
 Wavefront chunked prefill (hf_overrides {"loop_wavefront": true}): a prompt
 chunk does one loop per engine step instead of all of them, so that one call
 holds the newest chunk at loop 0, the one before it at loop 1, and so on; the
@@ -93,6 +97,7 @@ from vllm.forward_context import create_forward_context, override_forward_contex
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata, build_slot_mappings_by_layer
+from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 
@@ -147,7 +152,12 @@ class LoopedModelState(DefaultModelState):
         # Folded KV layout: number of loops folded into each KV block, else 0.
         self.fold = self.total_loops if getattr(model, "loop_kv_layout", "") == "folded" else 0
         # One KV module per layer: the per-loop graphs do not depend on the loop.
-        self.graph_per_loop = getattr(model, "loop_kv_layout", "per_loop") == "per_loop"
+        self.graph_per_loop = getattr(model, "loop_kv_layout", "per_loop") in ("per_loop", "first_then_shared")
+        # The graph of a loop is keyed by the KV module the loop uses (several
+        # loops share one module, and then one graph, with first_then_shared).
+        layers = getattr(getattr(model, "model", None), "layers", None)
+        attention = getattr(layers[0], "self_attn", None) if layers else None
+        self.graph_key = list(getattr(attention, "kv_module_of_loop", range(self.total_loops)))
         # Per-loop CUDA graphs, captured inside the first decode step.
         self.use_graphs = self.compact and bool(getattr(model, "loop_graphs", False))
         self.graph_sizes = [s for s in LOOP_GRAPH_SIZES if s <= self.max_num_reqs]
@@ -202,10 +212,14 @@ class LoopedModelState(DefaultModelState):
                 raise ValueError("pipeline self-speculation needs the folded KV layout and draft_loops dividing the loops")
             n, w = self.max_num_reqs, self.spec_drafts + 1
             self.pipe_depths = {}
+            self.pipe_exit_at = {}  # per request slot, parallel to pipe_depths: loops done when a token stopped (0: running)
             self.pipe_position = np.full(n, -2, dtype=np.int64)
             self.pipe_token = torch.full((n, w), -1, dtype=torch.int64, device=device)
             self.pipe_candidate = torch.full((n, w), -1, dtype=torch.int64, device=device)
             self.pipe_state = None  # allocated with the graph buffers
+            # LoopCache's dynamic pipeline: re-draft margin in logits (None: off).
+            margin = (spec.speculator_options or {}).get("redraft_margin")
+            self.pipe_redraft = None if margin is None else float(margin)
         # Refill mode: per request slot, the token that was still looping when
         # the last step ended: loops done (host; -1: none), id, position, state.
         self.spec_refill = bool(self.spec_drafts) and (spec.speculator_options or {}).get("mode") == "refill"
@@ -222,6 +236,28 @@ class LoopedModelState(DefaultModelState):
             # cannot complete more in this step). 1: as soon as every request has
             # a token. More: fewer engine steps per token, later streaming.
             self.refill_min_tokens = int((spec.speculator_options or {}).get("min_tokens_per_step", 1))
+        # Chain mode (CopyLoop): per request slot, the prompt, the tokens
+        # committed so far, the output budget and the groups in flight.
+        self.spec_chain = bool(self.spec_drafts) and (spec.speculator_options or {}).get("mode") == "chain"
+        if self.spec_chain:
+            options = spec.speculator_options or {}
+            if not self.fold or self.total_loops % self.spec_loops:
+                raise ValueError("chain mode needs the folded KV layout and draft_loops dividing the loops")
+            if getattr(vllm_config.scheduler_config, "async_scheduling", False):
+                raise ValueError("chain mode needs async_scheduling=False")
+            self.chain_k = int(options.get("chain_k", 6))
+            self.chain_screen = bool(options.get("screen", True))
+            # Groups in flight span at most (loops / draft_loops) * (chain_k + 1)
+            # positions from the token a request waits for, and vLLM reserves KV
+            # only for 1 + num_speculative_tokens of them.
+            need = (self.total_loops // self.spec_loops) * (self.chain_k + 1) - 1
+            if self.spec_drafts < need:
+                raise ValueError(f"chain mode with chain_k={self.chain_k} needs num_speculative_tokens >= {need}")
+            self.chain = {}
+        if self.spec_drafts and getattr(getattr(model, "model", None), "exit_gate_type", "") == "preloop":
+            # The speculation modes start tokens inside the forward; their depth
+            # would have to come from the preloop gate there too.
+            raise ValueError("the preloop exit gate cannot be combined with self-speculation yet")
         self.step_req_id = None  # one request id of the current step; None in dummy runs
 
     def add_request(self, req_index, new_req_data):
@@ -247,17 +283,33 @@ class LoopedModelState(DefaultModelState):
         self.wave.pop(req_index, None)
         if self.wavefront and "loops" in args:
             raise ValueError("loop_wavefront does not support a whole-request loop count")
-        if self.spec_refill:
+        if self.spec_chain:
+            if any(key in args for key in ("exit_threshold", "min_loops", "max_loops", "loops", "exit_trace")):
+                raise ValueError("chain mode runs every token for all loops: no per-request loop settings")
+            prompt = list(new_req_data.prompt_token_ids or [])
+            self.chain[req_index] = {
+                "prompt": prompt,
+                "history": list(new_req_data.prefill_token_ids[len(prompt):]),  # output tokens committed so far
+                "max_tokens": params.max_tokens if params is not None and params.max_tokens is not None else 1 << 30,
+                "groups": [],
+                # Proposals are greedy: a request that samples gets none (one token per step).
+                "greedy": params is not None and params.temperature == 0,
+            }
+        elif self.spec_refill:
             self.refill_done[req_index] = -1
             # The next token is started from the most likely token; a request
             # that samples would mostly start the wrong one.
             self.req_greedy[req_index] = params is not None and params.temperature == 0
         elif self.spec_drafts:
-            if any(key in args for key in ("exit_threshold", "min_loops", "max_loops", "loops", "exit_trace")):
-                raise ValueError("self-speculation runs every token for all loops: no per-request loop settings")
+            # Pipeline mode: every token in flight may exit early (WaveFront's
+            # adaptive depth). Block mode verifies at full depth only.
+            fixed = ("loops", "exit_trace") if self.spec_pipeline else ("exit_threshold", "min_loops", "max_loops", "loops", "exit_trace")
+            if any(key in args for key in fixed):
+                raise ValueError(f"self-speculation in this mode takes none of the per-request keys {fixed}")
             self.spec_position[req_index] = -1  # nothing kept for the new request in this slot
             if self.spec_pipeline:
                 self.pipe_depths.pop(req_index, None)
+                self.pipe_exit_at.pop(req_index, None)
                 self.pipe_position[req_index] = -2
         if "loops" in args:
             loops = int(args["loops"])
@@ -464,7 +516,7 @@ class LoopedModelState(DefaultModelState):
         input_batch = self.attn_args[0]
         if input_batch.num_tokens != num_tokens or num_tokens > self.graph_sizes[-1]:
             return False
-        if self.spec_pipeline and input_batch.num_reqs * (self.spec_drafts + 1) > self.graph_sizes[-1]:
+        if (self.spec_pipeline or self.spec_chain) and input_batch.num_reqs * (self.spec_drafts + 1) > self.graph_sizes[-1]:
             return False  # the tokens in flight would not fit the buffers
         if input_batch.num_reqs == num_tokens:
             return True
@@ -551,7 +603,9 @@ class LoopedModelState(DefaultModelState):
             # K/V of the rows that exited after `loop` go into every later loop's
             # KV. Folded layout: into the layer's one module, at g_final_slots.
             for modules, (key, value) in zip(self.g_kv_modules, self.g_kv_stage):
-                for later in modules if self.fold else modules[loop + 1 :]:
+                # Every later loop's module once, not the exit loop's own (first_then_shared).
+                later_modules = list(modules) if self.fold else [m for m in dict.fromkeys(modules[loop + 1 :]) if m is not modules[loop]]
+                for later in later_modules:
                     later.impl.do_kv_cache_update(
                         later,
                         key.view(-1, later.num_kv_heads, later.head_size),
@@ -586,7 +640,9 @@ class LoopedModelState(DefaultModelState):
                 # The attention layers find their metadata in the forward context.
                 with override_forward_context(create_forward_context(metadata, self.vllm_config, slot_mapping=slots)):
                     for loop in range(self.total_loops if self.graph_per_loop else 1):
-                        loop_graphs[loop, n] = capture(
+                        if (self.graph_key[loop], n) in loop_graphs:
+                            continue
+                        loop_graphs[self.graph_key[loop], n] = capture(
                             lambda: model.loop_graph_run(
                                 loop, n, self.g_state, self.g_positions, self.g_ctl, self.g_exit, self.g_kv_stage
                             )
@@ -680,7 +736,7 @@ class LoopedModelState(DefaultModelState):
                 # see the rows, as vLLM does before replaying its own graphs.
                 self.graph_attn(n, padded, seq_bound)
                 rows_changed = False
-            self.loop_graphs[loop if self.graph_per_loop else 0, padded].replay()
+            self.loop_graphs[self.graph_key[loop] if self.graph_per_loop else 0, padded].replay()
 
             done = done + 1
             if not (gate & (min_loops <= done)).any():
@@ -892,7 +948,7 @@ class LoopedModelState(DefaultModelState):
 
     # ---- Self-speculation ----------------------------------------------------
 
-    def draft(self, input_batch, num_sampled, last_sampled, num_computed, drafts):
+    def draft(self, input_batch, num_sampled, last_sampled, num_computed, drafts, sampling=None):
         """Propose `drafts.shape[1]` tokens for every request of the step that
         has just sampled a token (num_sampled > 0); the other requests get -1.
 
@@ -902,6 +958,11 @@ class LoopedModelState(DefaultModelState):
         token from the state it reaches. The passes write the K/V of those
         loops for their positions, which vLLM has reserved (num_lookahead_tokens
         of the speculator config), and the state is kept for `spec_lookup`.
+
+        sampling: None, or (temperature, seeds, draft logits cache) for
+        probabilistic drafting: a request that samples draws the next token at
+        its temperature with vLLM's own draft sampler, which also keeps the
+        draft logits for the rejection sampler.
         """
         num_reqs = input_batch.num_reqs
         drafts.fill_(-1)
@@ -941,12 +1002,22 @@ class LoopedModelState(DefaultModelState):
                     self.g_slots[0, :n] = self.fold_slots(self.g_base_slots[0, :n], loop)
                 if loop == 0:
                     self.graph_attn(n, padded, seq_bound)
-                self.loop_graphs[loop if self.graph_per_loop else 0, padded].replay()
+                self.loop_graphs[self.graph_key[loop] if self.graph_per_loop else 0, padded].replay()
             for name, buffer in self.g_state.items():
                 self.spec_state[name][slot, j] = buffer[:n]
             self.spec_position[slot, j] = torch.where(active, position, -1)
             self.spec_token[slot, j] = tokens
-            tokens = model.compute_logits(model.loop_graph_output(self.g_state, slice(0, n))).argmax(-1)
+            logits = model.compute_logits(model.loop_graph_output(self.g_state, slice(0, n)))
+            if sampling is None:
+                tokens = logits.argmax(-1)
+            else:
+                temperature, seeds, draft_logits = sampling
+                tokens = gumbel_sample(
+                    logits.to(draft_logits.values.dtype), slot, temperature, seeds, (position + 1).contiguous(),
+                    apply_temperature=True, is_drafting=True, logits_cache=draft_logits.values,
+                    logits_cache_col=torch.tensor(j, dtype=torch.int64, device=self.device),
+                    logits_cache_row_mapping=draft_logits.row_mapping,
+                )
             drafts[:n, j] = torch.where(active, tokens, -1)
         self.log_loop_rows([n] * (drafts.shape[1] * self.spec_loops), on_graphs=True, kind="draft_rows")
 
@@ -1125,6 +1196,11 @@ class LoopedModelState(DefaultModelState):
             first[starts[r]] = True
         masked = slot_mappings.clone()
         masked[:, torch.from_numpy(np.flatnonzero(~first)).to(self.device)] = PAD_SLOT_ID
+        if self.spec_chain:
+            # vLLM's sampler reads the proposals from these rows after the
+            # forward; nothing is computed for them in this step.
+            proposal_rows = np.flatnonzero(~first[: int(starts[-1])])
+            input_batch.input_ids[torch.from_numpy(proposal_rows).to(self.device)] = -1
         self.attn_args = (input_batch, block_tables, masked, attn_groups, kv_cache_config)
         return torch.from_numpy(np.flatnonzero(first)).to(self.device)
 
@@ -1132,11 +1208,13 @@ class LoopedModelState(DefaultModelState):
         """Pipeline self-speculation (vllm-rlt's speculative mode "pipeline"),
         for a step in which every request waits for one token.
 
-        Each request has a few consecutive tokens in flight. One sub-step runs
-        `spec_loops` loops on all of them, each at its own depth. A token that
-        has done its first `spec_loops` loops proposes the next token, which
-        joins at the following position. The step ends when the oldest token
-        of every request has done all loops; its state is the output. vLLM
+        Each request has a few consecutive tokens in flight. One tick runs one
+        loop on all of them, each at its own depth (WaveFront's schedule). A
+        token that has done its first `spec_loops` loops proposes the next
+        token, which joins at the following position in the next tick. The
+        step ends when the oldest token of every request has finished; its
+        state is the output. With every token at full depth, `spec_loops`
+        ticks are one sub-step of vllm-rlt's pipeline mode. vLLM
         then samples the request's next token: if it is the token that was
         proposed, the tokens in flight stay (the next step may need a single
         sub-step); if not, they are dropped. The rows vLLM schedules for
@@ -1144,9 +1222,17 @@ class LoopedModelState(DefaultModelState):
         (LoopSelfSpeculator returns -1), so that vLLM takes one token per step
         from the first row of each request.
 
+        Early exit (WaveFront's adaptive depth): a token in flight stops at
+        the loop where its request's exit rule fires, as it would without
+        speculation; its K/V of that loop goes into the later loops' KV at that
+        moment, and it waits, finished, until it is the oldest. A token that
+        exits at the loop where it would propose does not propose (as in
+        WaveFront's scheduler). The output is the same as per-token early exit
+        without speculation.
+
         Returns the output and exit depth of every row of the step (zeros
         except for the first row of each request), the rows of every loop
-        call, and the number of sub-steps.
+        call, and the number of ticks.
         """
         if self.loop_graphs is None:
             self.capture_graphs()
@@ -1172,9 +1258,11 @@ class LoopedModelState(DefaultModelState):
             depths = self.pipe_depths.get(int(slot_np[r]))
             if answer[0][r] and depths is not None and len(depths) > 1:
                 self.pipe_depths[int(slot_np[r])] = depths[1:]
+                self.pipe_exit_at[int(slot_np[r])] = self.pipe_exit_at[int(slot_np[r])][1:]
                 continued.append(r)
             else:
                 self.pipe_depths[int(slot_np[r])] = [0]
+                self.pipe_exit_at[int(slot_np[r])] = [0]
                 fresh.append(r)
             self.pipe_position[slot_np[r]] = position_np[r]
         if continued:
@@ -1190,7 +1278,10 @@ class LoopedModelState(DefaultModelState):
             self.pipe_token[slot[rows], 0] = head_token[rows]
 
         output = None
-        hidden_size = None
+        head_depth = np.full(num_reqs, float(total), dtype=np.float32)  # exit depth of each request's oldest token
+        # Exit settings of every request (all its tokens share them): (threshold, min_loops, max_loops).
+        req_ctl = self.step_ctl_np[input_batch.query_start_loc_np[:num_reqs]].copy()
+        req_ctl_dev = torch.from_numpy(req_ctl).to(device)
 
         def emit(reqs, hidden):
             nonlocal output
@@ -1211,6 +1302,8 @@ class LoopedModelState(DefaultModelState):
         if ready:
             reqs = torch.tensor(ready, device=device)
             emit(reqs, model.loop_graph_output({k: v[slot[reqs], 0] for k, v in self.pipe_state.items()}, slice(None)))
+            for r in ready:
+                head_depth[r] = self.pipe_exit_at[int(slot_np[r])][0]
 
         def place(rows, reqs, indexes, new_tokens=None):
             """Fill buffer rows `rows` for the tokens (request, index) given on the host."""
@@ -1235,13 +1328,43 @@ class LoopedModelState(DefaultModelState):
         n = len(row_req)
         if n:
             place(torch.arange(n, device=device), row_req, row_index)
-            self.g_ctl[:n] = self.full_depth_row
-        buffers = [*state.values(), self.g_positions, self.g_seq_lens, self.g_base_table]
+            self.g_ctl[:n] = req_ctl_dev[torch.from_numpy(row_req).to(device)]
+        buffers = [*state.values(), self.g_positions, self.g_seq_lens, self.g_base_table, self.g_ctl]
+
+        def finish(finished, loop):
+            """Take the rows that stop after the loop just run out of the buffers
+            (finished: host bool per row): keep their state, write their K/V
+            into the loops they skip, emit the oldest token of a request."""
+            nonlocal n, row_req, row_index, done, proposing_mask
+            rows = torch.from_numpy(np.flatnonzero(finished)).to(device)
+            exit_done = done[finished]
+            self.write_exit_kv(rows, exit_done, loop)
+            req_dev, index_dev = torch.from_numpy(row_req[finished]).to(device), torch.from_numpy(row_index[finished]).to(device)
+            for name, buffer in state.items():
+                self.pipe_state[name][slot[req_dev], index_dev] = buffer[rows]
+            for r, i, d in zip(row_req[finished], row_index[finished], exit_done):
+                self.pipe_depths[int(slot_np[r])][i] = total
+                self.pipe_exit_at[int(slot_np[r])][i] = int(d)
+            heads = finished & (row_index == 0)
+            if heads.any():
+                emit(torch.from_numpy(row_req[heads]).to(device), model.loop_graph_output(state, torch.from_numpy(np.flatnonzero(heads)).to(device)))
+                head_depth[row_req[heads]] = done[heads]
+            keep = np.flatnonzero(~finished)
+            keep_rows = torch.from_numpy(keep).to(device)
+            n = len(keep)
+            for buffer in buffers:
+                buffer[:n] = buffer[keep_rows]
+            self.g_base_slots[0, :n] = self.g_base_slots[0, keep_rows]
+            row_req, row_index, done = row_req[keep], row_index[keep], done[keep]
+            proposing_mask = proposing_mask[keep]
 
         loop_rows, substeps, rows_changed = [], 0, True
+        proposing_mask = np.zeros(n, dtype=bool)
         while any(self.pipe_depths[int(slot_np[r])][0] < total for r in range(num_reqs)):
-            substeps += 1
-            for _ in range(per_substep):
+            substeps += 1  # one tick
+            for _ in range(1):
+                if n == 0:
+                    break
                 loop_rows.append(n)
                 padded = next(s for s in self.graph_sizes if s >= n)
                 loop = int(done[0]) if (done == done[0]).all() else torch.from_numpy(done).to(device)
@@ -1253,39 +1376,91 @@ class LoopedModelState(DefaultModelState):
                     rows_changed = False
                 self.loop_graphs[0, padded].replay()
                 done = done + 1
+                # Rows that stop after this loop: all loops done, or the exit rule fired.
+                ctl = req_ctl[row_req]
+                if (self.gate_active(ctl[:, 0]) & (ctl[:, 1] <= done)).any():
+                    exits = self.g_exit[:n].cpu().numpy().copy()  # host waits for the GPU here
+                else:
+                    exits = ctl[:, 2] <= done
+                # Rows that have just done their first loops propose the next
+                # token, unless they stop at that very loop.
+                proposing_mask = (done == per_substep) & ~exits
+                if exits.any():
+                    finish(exits, loop)
+                    rows_changed = True
             for r, i, d in zip(row_req, row_index, done):
                 self.pipe_depths[int(slot_np[r])][i] = int(d)
 
-            # Tokens that have just done their first loops propose the next token.
-            proposing = np.flatnonzero(done == per_substep)
+            if self.pipe_redraft is not None:
+                # LoopCache's dynamic pipeline (its method 1) instead of a proposal
+                # at exactly `spec_loops` loops: every token in flight that has
+                # done at least `spec_loops` loops reads out in every tick. In a
+                # request, the first token whose read-out differs from the token
+                # after it by at least the margin (logit of the read-out minus
+                # logit of that token), or that has no token after it, drops the
+                # tokens after it and starts its read-out after it.
+                ready = np.flatnonzero(done >= per_substep)
+                events = {}
+                if len(ready):
+                    rows = torch.from_numpy(ready).to(device)
+                    logits = model.compute_logits(model.loop_graph_output(state, rows))
+                    best = logits.argmax(-1)
+                    req_dev = torch.from_numpy(row_req[ready]).to(device)
+                    child_index = torch.from_numpy(np.minimum(row_index[ready] + 1, width - 1)).to(device)
+                    child = self.pipe_token[slot[req_dev], child_index]
+                    gain = (
+                        logits.gather(1, best[:, None])[:, 0].float() - logits.gather(1, child.clamp(min=0)[:, None])[:, 0].float()
+                    )
+                    best_np, child_np, gain_np = (t.cpu().numpy() for t in (best, child, gain))  # host waits here
+                    for k, row in enumerate(ready):
+                        r, i = int(row_req[row]), int(row_index[row])
+                        if len(self.pipe_depths[int(slot_np[r])]) > i + 1:
+                            hit = best_np[k] != child_np[k] and gain_np[k] >= self.pipe_redraft
+                        else:
+                            hit = i + 1 < width and position_np[r] + i + 1 < max_position
+                        if hit and (r not in events or i < events[r][0]):
+                            events[r] = (i, int(best_np[k]))
+                if events:
+                    drop = np.zeros(n, dtype=bool)
+                    for r, (i, _) in events.items():
+                        key = int(slot_np[r])
+                        del self.pipe_depths[key][i + 1 :]
+                        del self.pipe_exit_at[key][i + 1 :]
+                        self.pipe_token[int(slot_np[r]), i + 1 :] = -1
+                        drop |= (row_req == r) & (row_index > i)
+                    if drop.any():
+                        keep_rows = torch.from_numpy(np.flatnonzero(~drop)).to(device)
+                        n = int((~drop).sum())
+                        for buffer in buffers:
+                            buffer[:n] = buffer[keep_rows]
+                        self.g_base_slots[0, :n] = self.g_base_slots[0, keep_rows]
+                        row_req, row_index, done = row_req[~drop], row_index[~drop], done[~drop]
+                        proposing_mask = proposing_mask[~drop]
+                        rows_changed = True
+                    starting = [(r, i + 1, token) for r, (i, token) in events.items() if i + 1 < width]
+                    if starting:
+                        reqs = np.array([r for r, _, _ in starting], dtype=np.int64)
+                        indexes = np.array([i for _, i, _ in starting], dtype=np.int64)
+                        tokens = torch.tensor([t for _, _, t in starting], dtype=torch.int64, device=device)
+                        self.pipe_token[slot[torch.from_numpy(reqs).to(device)], torch.from_numpy(indexes).to(device)] = tokens
+                        place(torch.arange(n, n + len(starting), device=device), reqs, indexes, new_tokens=tokens)
+                        self.g_ctl[n : n + len(starting)] = req_ctl_dev[torch.from_numpy(reqs).to(device)]
+                        for r in reqs:
+                            self.pipe_depths[int(slot_np[r])].append(0)
+                            self.pipe_exit_at[int(slot_np[r])].append(0)
+                        row_req, row_index = np.concatenate([row_req, reqs]), np.concatenate([row_index, indexes])
+                        done = np.concatenate([done, np.zeros(len(starting), dtype=np.int64)])
+                        proposing_mask = np.concatenate([proposing_mask, np.zeros(len(starting), dtype=bool)])
+                        n += len(starting)
+                        rows_changed = True
+                continue
+
+            proposing = np.flatnonzero(proposing_mask)
             if len(proposing):
                 rows = torch.from_numpy(proposing).to(device)
                 proposed = model.compute_logits(model.loop_graph_output(state, rows)).argmax(-1)
                 req_dev, index_dev = torch.from_numpy(row_req[proposing]).to(device), torch.from_numpy(row_index[proposing]).to(device)
                 self.pipe_candidate[slot[req_dev], index_dev] = proposed
-            # Tokens that have done all loops leave the buffers: the oldest one of a
-            # request is its output, a later one waits in the kept state.
-            finished = done >= total
-            if finished.any():
-                rows = torch.from_numpy(np.flatnonzero(finished)).to(device)
-                req_dev, index_dev = torch.from_numpy(row_req[finished]).to(device), torch.from_numpy(row_index[finished]).to(device)
-                for name, buffer in state.items():
-                    self.pipe_state[name][slot[req_dev], index_dev] = buffer[rows]
-                heads = finished & (row_index == 0)
-                if heads.any():
-                    emit(torch.from_numpy(row_req[heads]).to(device), model.loop_graph_output(state, torch.from_numpy(np.flatnonzero(heads)).to(device)))
-                keep = np.flatnonzero(~finished)
-                keep_rows = torch.from_numpy(keep).to(device)
-                n = len(keep)
-                for buffer in buffers:
-                    buffer[:n] = buffer[keep_rows]
-                self.g_base_slots[0, :n] = self.g_base_slots[0, keep_rows]
-                # `proposing` rows are never `finished` rows unless spec_loops == total, which is excluded.
-                new_of_old = np.full(len(done), -1, dtype=np.int64)
-                new_of_old[keep] = np.arange(n)
-                proposing = new_of_old[proposing]
-                row_req, row_index, done = row_req[keep], row_index[keep], done[keep]
-                rows_changed = True
             # The proposals join as new tokens, if the request has room for one more.
             joining = [
                 (k, row)
@@ -1300,11 +1475,13 @@ class LoopedModelState(DefaultModelState):
                 tokens = proposed[picks]
                 self.pipe_token[slot[torch.from_numpy(reqs).to(device)], torch.from_numpy(indexes).to(device)] = tokens
                 place(torch.arange(n, n + len(joining), device=device), reqs, indexes, new_tokens=tokens)
-                self.g_ctl[n : n + len(joining)] = self.full_depth_row
+                self.g_ctl[n : n + len(joining)] = req_ctl_dev[torch.from_numpy(reqs).to(device)]
                 for r in reqs:
                     self.pipe_depths[int(slot_np[r])].append(0)
+                    self.pipe_exit_at[int(slot_np[r])].append(0)
                 row_req, row_index = np.concatenate([row_req, reqs]), np.concatenate([row_index, indexes])
                 done = np.concatenate([done, np.zeros(len(joining), dtype=np.int64)])
+                proposing_mask = np.concatenate([proposing_mask, np.zeros(len(joining), dtype=bool)])
                 n += len(joining)
                 rows_changed = True
 
@@ -1314,12 +1491,252 @@ class LoopedModelState(DefaultModelState):
             for name, buffer in state.items():
                 self.pipe_state[name][slot[req_dev], index_dev] = buffer[:n]
         depth = torch.zeros(positions.shape[0], dtype=torch.float32, device=device)
-        depth[first_row] = float(total)
+        depth[first_row] = torch.from_numpy(head_depth).to(device)
         return output, depth, loop_rows, substeps
 
     def row_done(self, reqs, indexes, slot_np):
         """Loops done by the tokens (request, index), from the host record."""
         return np.array([self.pipe_depths[int(slot_np[r])][i] for r, i in zip(reqs, indexes)], dtype=np.int64)
+
+    @staticmethod
+    def lookup_chain(context, limit):
+        """CopyLoop's proposal from the context: the tokens that followed the
+        most recent earlier occurrence of the longest suffix of `context` (4
+        tokens down to 1), at most `limit` of them; [] if no suffix occurs
+        earlier. An occurrence must be followed by at least one token."""
+        values = np.asarray(context, dtype=np.int64)
+        n = len(values)
+        for width in range(min(4, n), 0, -1):
+            if n - 1 < width:
+                continue
+            windows = np.lib.stride_tricks.sliding_window_view(values[: n - 1], width)
+            hits = np.flatnonzero((windows == values[n - width :]).all(axis=1))
+            if len(hits):
+                start = int(hits[-1])
+                return values[start + width : start + width + limit].tolist()
+        return []
+
+    def chain_group(self, rec, before, head, start, limit_position):
+        """A new group: `head`, then the tokens copied from the context, cut to
+        the request's output budget and to the positions vLLM reserved.
+        before: output tokens in front of the head."""
+        prefix_len = len(before)
+        if prefix_len >= rec["max_tokens"]:
+            return None
+        tokens = [head]
+        if rec["greedy"]:
+            tokens += self.lookup_chain(rec["prompt"] + before + [head], self.chain_k)
+        tokens = tokens[: rec["max_tokens"] - prefix_len]
+        tokens = tokens[: max(limit_position - start + 1, 0)]
+        if not tokens:
+            return None
+        return {"tokens": tokens, "start": start, "depth": 0, "state": None}
+
+    def chain_propose(self, input_batch, num_sampled, last_sampled, num_computed, drafts):
+        """Chain mode, after vLLM has sampled. For every request that committed
+        tokens: record them; keep the next group in flight if vLLM took the
+        whole oldest group and the next group starts with the token vLLM
+        sampled after it, else start a new group from that token; hand the new
+        oldest group's copied tail to vLLM as the proposals of the next step."""
+        drafts.fill_(-1)
+        n = input_batch.num_reqs
+        if n == 0:
+            return
+        slot_np = input_batch.idx_mapping_np[:n]
+        slot = input_batch.idx_mapping[:n]
+        sampled = num_sampled[:n].cpu().numpy()  # host waits here
+        tokens = last_sampled.view(-1)[slot].cpu().numpy()
+        position = num_computed[slot].cpu().numpy()  # position of the token just sampled
+        table = np.full((n, drafts.shape[1]), -1, dtype=np.int64)
+        decisions = []
+        for r in range(n):
+            rec = self.chain.get(int(slot_np[r]))
+            if sampled[r] <= 0 or rec is None:
+                continue
+            b, accepted = int(tokens[r]), int(sampled[r]) - 1
+            groups = rec["groups"]
+            keep = False
+            if groups:
+                oldest = groups[0]
+                rec["history"].extend(oldest["tokens"][1 : 1 + accepted])
+                keep = accepted == len(oldest["tokens"]) - 1 and len(groups) > 1 and groups[1]["tokens"][0] == b
+            rec["history"].append(b)
+            if keep:
+                groups.pop(0)
+                assert groups[0]["start"] == int(position[r]), (groups[0]["start"], int(position[r]))
+            else:
+                group = self.chain_group(rec, rec["history"][:-1], b, int(position[r]), int(position[r]) + drafts.shape[1])
+                groups[:] = [group] if group is not None else []
+            if groups:
+                tail = groups[0]["tokens"][1:]
+                table[r, : len(tail)] = tail
+            decisions.append({"req": r, "accepted": accepted, "continue": keep})
+        drafts[:n] = torch.from_numpy(table).to(drafts.device)
+        if self.trace_path and self.step_req_id is not None:
+            with open(self.trace_path, "a") as f:
+                f.write(json.dumps({"chain_decisions": decisions, "first_req_id": self.step_req_id}) + "\n")
+
+    def run_chain_step(self, input_ids, positions):
+        """Chain mode (CopyLoop's grouped lookup chains, with every group in
+        one call), for a step in which every request waits for one token.
+
+        A request has groups in flight, oldest first. A group is a head token
+        followed by up to `chain_k` tokens copied from the context
+        (`lookup_chain`), at consecutive positions; every token is a row. One
+        tick runs one loop on all rows, each at its group's depth; a row sees
+        the K/V the earlier rows of its request wrote in the same call. A group
+        that has just done `spec_loops` loops is screened: it is cut after the
+        first row whose prediction at that depth differs from the next row's
+        token, and the prediction of the last kept row starts the next group,
+        with a tail looked up from the context up to it. The oldest group, at
+        full depth, is the output: vLLM's rows of the request are its tokens
+        (vLLM got its tail as proposals), so vLLM's own sampler commits the
+        longest matching prefix plus one token. If screening cut the oldest
+        group, its dropped proposals are withdrawn from vLLM's rows. A request
+        waits once its oldest group is done; the step ends when all are.
+
+        Returns the output and exit depth of every row of the step, the rows
+        of every call, the ticks of every request and some counts.
+        """
+        if self.loop_graphs is None:
+            self.capture_graphs()
+        input_batch, block_tables, _, _, kv_cache_config = self.attn_args
+        model, device, state = self.model, self.device, self.g_state
+        num_reqs = input_batch.num_reqs
+        total, screen_depth = self.total_loops, self.spec_loops
+        width = self.spec_drafts + 1
+        block_size = kv_cache_config.kv_cache_groups[0].block_size
+        table = block_tables[0][:num_reqs]
+        first_row_np = input_batch.query_start_loc_np[:num_reqs].astype(np.int64)
+        first_row = torch.from_numpy(first_row_np).to(device)
+        # Rows vLLM scheduled per request (1 + K, or 1 in some warmup steps).
+        rows_of = np.diff(input_batch.query_start_loc_np[: num_reqs + 1]).astype(np.int64)
+        slot_np = input_batch.idx_mapping_np[:num_reqs]
+        head = torch.stack([input_ids[first_row].to(torch.int64), positions[first_row].to(torch.int64)]).cpu().numpy()
+        recs = [self.chain[int(slot_np[r])] for r in range(num_reqs)]
+        for r, rec in enumerate(recs):
+            groups = rec["groups"]
+            if not groups or groups[0]["start"] != head[1][r] or groups[0]["tokens"][0] != head[0][r]:
+                # Not what chain_propose left (e.g. the first step after a
+                # resumption): start over from the token vLLM gives.
+                group = self.chain_group(rec, rec["history"][:-1], int(head[0][r]), int(head[1][r]), int(head[1][r]) + width - 1)
+                rec["groups"] = [group or {"tokens": [int(head[0][r])], "start": int(head[1][r]), "depth": 0, "state": None}]
+                stale = np.arange(first_row_np[r] + 1, first_row_np[r] + rows_of[r])
+                if len(stale):
+                    input_batch.input_ids[torch.from_numpy(stale).to(device)] = -1
+            # Only positions vLLM reserved KV for in this step can be computed
+            # (always the case with 1 + K rows; not in some warmup steps).
+            limit = int(head[1][r]) + int(rows_of[r]) - 1
+            kept = []
+            for g in rec["groups"]:
+                room = limit - g["start"] + 1
+                if room <= 0:
+                    break
+                if len(g["tokens"]) > room:
+                    g["tokens"] = g["tokens"][:room]
+                    if g["state"] is not None:
+                        g["state"] = {name: rows[:room] for name, rows in g["state"].items()}
+                    kept.append(g)
+                    break
+                kept.append(g)
+            rec["groups"] = kept
+
+        output = None
+        finished = {}
+        ticks = np.zeros(num_reqs, dtype=np.int64)
+        loop_rows = []
+        counts = {"screened": 0, "cut": 0, "new_groups": 0, "new_group_tokens": 0}
+        while len(finished) < num_reqs:
+            entries = [(r, gi, g) for r in range(num_reqs) if r not in finished for gi, g in enumerate(recs[r]["groups"])]
+            for _, _, g in entries:
+                if g["state"] is None:
+                    g["state"] = model.loop_graph_state(len(g["tokens"]), device)
+                    ids = torch.tensor(g["tokens"], dtype=torch.int64, device=device)
+                    model.loop_graph_begin(g["state"], slice(None), model.embed_input_ids(ids))
+            lengths = [len(g["tokens"]) for _, _, g in entries]
+            n = sum(lengths)
+            for name, buffer in state.items():
+                buffer[:n] = torch.cat([g["state"][name] for _, _, g in entries])
+            position_np = np.concatenate([g["start"] + np.arange(len(g["tokens"])) for _, _, g in entries])
+            row_req = torch.from_numpy(np.repeat([r for r, _, _ in entries], lengths)).to(device)
+            loops = torch.from_numpy(np.repeat([g["depth"] for _, _, g in entries], lengths)).to(device)
+            position = torch.from_numpy(position_np).to(device)
+            self.g_positions[:n] = position
+            self.g_seq_lens[:n] = (position + 1).to(self.g_seq_lens.dtype)
+            self.g_base_table[:n] = table[row_req]
+            block = table[row_req].gather(1, torch.div(position, block_size, rounding_mode="floor").unsqueeze(1)).squeeze(1)
+            self.g_base_slots[0, :n] = block * block_size + position % block_size
+            self.g_ctl[:n] = self.full_depth_row
+            self.g_block_table[:n] = self.fold_tables((self.g_base_table[:n],), loops)[0]
+            self.g_slots[0, :n] = self.fold_slots(self.g_base_slots[0, :n], loops)
+            padded = next(s for s in self.graph_sizes if s >= n)
+            self.graph_attn(n, padded, torch.from_numpy((position_np + 1).astype(np.int32)))
+            self.loop_graphs[0, padded].replay()
+            loop_rows.append(n)
+            at = 0
+            for (r, gi, g), length in zip(entries, lengths):
+                g["state"] = {name: buffer[at : at + length].clone() for name, buffer in state.items()}
+                g["depth"] += 1
+                at += length
+            for r in {r for r, _, _ in entries}:
+                ticks[r] += 1
+
+            # Groups that have just done their first loops: screen them and start the next group.
+            screening = [(r, gi, g) for r, gi, g in entries if g["depth"] == screen_depth]
+            if screening:
+                hidden = torch.cat([model.loop_graph_output(g["state"], slice(None)) for _, _, g in screening])
+                predicted = model.compute_logits(hidden).argmax(-1).cpu().numpy()  # host waits here
+                at = 0
+                for r, gi, g in screening:
+                    groups = recs[r]["groups"]
+                    assert gi == len(groups) - 1, "only the youngest group can be at the screening depth"
+                    tokens = g["tokens"]
+                    guess = predicted[at : at + len(tokens)].tolist()
+                    at += len(tokens)
+                    keep = len(tokens) - 1
+                    if self.chain_screen and len(tokens) > 1:
+                        counts["screened"] += 1
+                        keep = next((j for j in range(len(tokens) - 1) if guess[j] != tokens[j + 1]), len(tokens) - 1)
+                        if keep < len(tokens) - 1:
+                            counts["cut"] += 1
+                            if gi == 0:
+                                # These proposals are in vLLM's rows: withdraw them.
+                                withdrawn = np.arange(first_row_np[r] + keep + 1, first_row_np[r] + min(len(tokens), rows_of[r]))
+                                if len(withdrawn):
+                                    input_batch.input_ids[torch.from_numpy(withdrawn).to(device)] = -1
+                            g["tokens"] = tokens[: keep + 1]
+                            g["state"] = {name: rows[: keep + 1] for name, rows in g["state"].items()}
+                    rec = recs[r]
+                    if not rec["greedy"]:
+                        continue
+                    before = rec["history"][:-1] + [t for x in groups[: gi + 1] for t in x["tokens"]]
+                    # vLLM reserved KV for the positions head .. head + K of this
+                    # step. A group started in the tick that finishes the oldest
+                    # one computes only from the next step on, whose head is
+                    # further on by the oldest group's tokens if that step
+                    # continues the chain (otherwise it is dropped).
+                    limit = int(head[1][r]) + int(rows_of[r]) - 1
+                    if groups[0]["depth"] >= total:
+                        limit = int(head[1][r]) + width - 1 + len(groups[0]["tokens"])
+                    child = self.chain_group(rec, before, int(guess[keep]), g["start"] + len(g["tokens"]), limit)
+                    if child is not None:
+                        groups.append(child)
+                        counts["new_groups"] += 1
+                        counts["new_group_tokens"] += len(child["tokens"])
+
+            # A request whose oldest group has done all loops waits for the others.
+            for r in range(num_reqs):
+                if r not in finished and recs[r]["groups"][0]["depth"] >= total:
+                    finished[r] = recs[r]["groups"][0]
+        hidden_size = finished[0]["state"]["hidden"].shape[-1]
+        output = torch.zeros((positions.shape[0], hidden_size), dtype=finished[0]["state"]["hidden"].dtype, device=device)
+        depth = torch.zeros(positions.shape[0], dtype=torch.float32, device=device)
+        for r, g in finished.items():
+            # vLLM verifies only the rows it scheduled; tokens past them are not committed.
+            count = int(min(len(g["tokens"]), rows_of[r]))
+            output[first_row_np[r] : first_row_np[r] + count] = model.loop_graph_output(g["state"], slice(0, count))
+            depth[first_row_np[r] : first_row_np[r] + rows_of[r]] = float(total)
+        return output, depth, loop_rows, ticks.tolist(), counts
 
     def spec_lookup(self, input_ids, positions):
         """For a step that verifies proposals: which rows can start from the

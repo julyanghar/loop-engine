@@ -23,15 +23,25 @@ it instead of starting over (with the folded KV layout).
 speculator_options {"mode": "pipeline", "draft_loops": 1} selects vllm-rlt's
 other mode instead: a request has several consecutive tokens in flight, one
 sub-step apart, and commits one token per step (LoopedModelState.run_pipeline_step).
+With num_speculative_tokens = loops / draft_loops this is also WaveFront's
+wavefront decoding; as in WaveFront's code, the tokens in flight may exit early
+by the request's own exit settings.
 
 speculator_options {"mode": "refill"} is not speculation: it is the refill
 mode of per-loop execution, which uses the same interface to let a request
 complete several tokens in a step (LoopedModelState.run_refill_step). Requests
 keep their own exit thresholds and loop limits there.
 
+speculator_options {"mode": "chain", "draft_loops": 1, "chain_k": 6} is
+CopyLoop: the units in flight are a token plus up to chain_k tokens copied
+from the context, screened after draft_loops loops and verified at full depth
+by vLLM's sampler as proposals (LoopedModelState.run_chain_step). It needs
+num_speculative_tokens >= (loops / draft_loops) * (chain_k + 1) - 1 (27 for
+Ouro), for the KV of the positions in flight.
+
 Needs hf_overrides loop_control, loop_compact and loop_graphs. Greedy
-proposals only; with the two speculation modes requests may not set their own
-loop limits or exit threshold.
+proposals only; in block mode requests may not set their own loop limits or
+exit threshold (verification is at full depth).
 """
 import torch
 
@@ -53,10 +63,24 @@ class LoopSelfSpeculatorConfig(SpeculatorConfig):
 class LoopSelfSpeculator(BaseSpeculator):
     def __init__(self, vllm_config, device, req_states):
         self.req_states = req_states
-        num_drafts = vllm_config.speculative_config.num_speculative_tokens
-        self.drafts = torch.full(
-            (vllm_config.scheduler_config.max_num_seqs, num_drafts), -1, dtype=torch.int64, device=device
-        )
+        spec = vllm_config.speculative_config
+        num_drafts = spec.num_speculative_tokens
+        max_num_reqs = vllm_config.scheduler_config.max_num_seqs
+        self.drafts = torch.full((max_num_reqs, num_drafts), -1, dtype=torch.int64, device=device)
+        # speculative_config "draft_sample_method": "probabilistic" (vllm-rlt's
+        # sampling mode of self-speculation): a request that samples draws its
+        # proposals from the draft distribution at its temperature, and vLLM's
+        # rejection sampler accepts them with probability min(1, p/q) using the
+        # draft logits kept here, so the output is a sample of the full-depth
+        # model. Greedy requests still propose the most likely token.
+        self.draft_logits = None
+        if getattr(spec, "draft_sample_method", "greedy") == "probabilistic":
+            from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+
+            self.draft_logits = DraftLogitsCache(
+                max_num_reqs, num_drafts, vllm_config.model_config.get_vocab_size(),
+                dtype=vllm_config.model_config.head_dtype, fill=0.0, device=device,
+            )
 
     def init_cudagraph_manager(self, cudagraph_mode) -> None:
         return None  # the draft passes run on the per-loop graphs of LoopedModelState
@@ -91,6 +115,11 @@ class LoopSelfSpeculator(BaseSpeculator):
         if dummy_run:
             return drafts
         state = LoopedModelState.current
+        if state.spec_chain:
+            # Chain mode: the proposals are the copied tail of the oldest group
+            # in flight (LoopedModelState.chain_propose).
+            state.chain_propose(input_batch, num_sampled, last_sampled, self.req_states.num_computed_tokens.gpu, drafts)
+            return drafts
         if state.spec_pipeline or state.spec_refill:
             # Pipeline mode keeps its tokens in flight to itself (see
             # LoopedModelState.run_pipeline_step), and refill starts tokens
@@ -98,5 +127,8 @@ class LoopSelfSpeculator(BaseSpeculator):
             # here, only the rows and the KV reserved for them.
             drafts.fill_(-1)
             return drafts
-        state.draft(input_batch, num_sampled, last_sampled, self.req_states.num_computed_tokens.gpu, drafts)
+        if self.draft_logits is not None and (state.spec_pipeline or state.spec_refill or state.spec_chain):
+            raise ValueError("probabilistic drafting is only for the block mode")
+        sampling = None if self.draft_logits is None else (temperature, seeds, self.draft_logits)
+        state.draft(input_batch, num_sampled, last_sampled, self.req_states.num_computed_tokens.gpu, drafts, sampling)
         return drafts

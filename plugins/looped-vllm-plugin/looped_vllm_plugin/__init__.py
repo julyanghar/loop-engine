@@ -19,6 +19,10 @@ def register():
     ModelRegistry.register_model(
         "RavenForCausalLM", "looped_vllm_plugin.huginn:HuginnForCausalLM"
     )
+    # 12/12: Huginn with pipeline parallelism, selected with hf_overrides={"architectures": ["HuginnPPForCausalLM"]}
+    ModelRegistry.register_model(
+        "HuginnPPForCausalLM", "looped_vllm_plugin.huginn_pp:HuginnPPForCausalLM"
+    )
     # 11/29 第五猜想加：两个 looped MoE 模型（模型目录的 config.json 里 architectures 直接写这两个名字，
     # 见 ~/tmp/fifth-problem-check/moe/check/hf-moe-ouro-500b、hf-loopie-6b）
     ModelRegistry.register_model(

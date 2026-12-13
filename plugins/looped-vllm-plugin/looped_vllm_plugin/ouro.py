@@ -235,17 +235,33 @@ class OuroAttention(nn.Module):
         #             attends to the KV of the last loop each earlier token ran.
         #   "folded": the same contents as "per_loop", stored in one module per
         #             layer (FoldedAttention). Only with per-loop execution.
+        #   "first_then_shared": the CDB paper engine's layout; loop d (from 0)
+        #             writes KV slot min(d, slots - 1) (hf_overrides
+        #             "loop_kv_slots", default 2): the first loops keep their
+        #             own KV, the later ones share the last slot.
         kv_layout = getattr(config, "loop_kv_layout", "per_loop")
-        if kv_layout not in ("per_loop", "shared", "folded"):
-            raise ValueError(f"loop_kv_layout must be per_loop, shared or folded, got {kv_layout!r}")
+        if kv_layout not in ("per_loop", "shared", "folded", "first_then_shared"):
+            raise ValueError(
+                f"loop_kv_layout must be per_loop, shared, folded or first_then_shared, got {kv_layout!r}"
+            )
         self.shared_kv = kv_layout == "shared"
         self.folded_kv = kv_layout == "folded"
         self.one_kv_module = self.shared_kv or self.folded_kv
+        # Index into self.attn of the KV module every loop uses.
+        if kv_layout == "first_then_shared":
+            slots = int(getattr(config, "loop_kv_slots", 2))
+            if not 2 <= slots <= total_ut_steps:
+                raise ValueError(f"loop_kv_slots must be in [2, {total_ut_steps}]")
+            self.kv_module_of_loop = [min(d, slots - 1) for d in range(total_ut_steps)]
+        elif self.one_kv_module:
+            self.kv_module_of_loop = [0] * total_ut_steps
+        else:
+            self.kv_module_of_loop = list(range(total_ut_steps))
         attention_cls, extra = Attention, {}
         if self.folded_kv:
             attention_cls, extra = FoldedAttention, {"num_loops": total_ut_steps}
         self.attn = nn.ModuleList()
-        for ut_step in range(1 if self.one_kv_module else total_ut_steps):
+        for ut_step in range(max(self.kv_module_of_loop) + 1):
             base_layer_idx = extract_layer_index(prefix)
             unique_layer_idx = ut_step * total_layers + base_layer_idx
 
@@ -290,7 +306,7 @@ class OuroAttention(nn.Module):
                 k = torch.where(done, previous[0], k)
                 v = torch.where(done, previous[1], v)
             exit_state.kv[self.layer_idx] = (k, v)
-        attn_output = self.attn[0 if self.one_kv_module else current_ut](q, k, v)
+        attn_output = self.attn[self.kv_module_of_loop[current_ut]](q, k, v)
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -452,9 +468,15 @@ class OuroModel(nn.Module):
         #               Its score after loop d decides about exiting at loop
         #               d + 1, so the decision is known one loop early. The
         #               weights are loaded in place of the original gate.
+        # "preloop":    the other gate of those forks (model.preloop_exit_gate):
+        #               a distribution over exit depths read from the token's
+        #               embedding before any loop, so the depth is known up
+        #               front (see OuroForCausalLM.preloop_ctl).
         self.exit_gate_type = getattr(config, "exit_gate_type", "early_exit")
-        if self.exit_gate_type not in ("early_exit", "lookahead"):
-            raise ValueError("exit_gate_type must be early_exit or lookahead")
+        if self.exit_gate_type not in ("early_exit", "lookahead", "preloop"):
+            raise ValueError("exit_gate_type must be early_exit, lookahead or preloop")
+        if self.exit_gate_type == "preloop":
+            self.preloop_exit_gate = ReplicatedLinear(config.hidden_size, getattr(config, "total_ut_steps", 4), bias=True)
         # hf_overrides {"loop_exit_delay": true}: with the original gate, a
         # decision made after loop d takes effect after loop d + 1 (vllm-rlt's
         # "ouro_delayed" mode; Loop-SGLang's default scheduling with the
@@ -559,7 +581,7 @@ class OuroModel(nn.Module):
             if "rotary_emb.inv_freq" in name:
                 continue
             # Gates that only the Loop-SGLang forks of the checkpoints carry.
-            if "preloop_exit_gate" in name:
+            if "preloop_exit_gate" in name and self.exit_gate_type != "preloop":
                 continue
             if "lookahead_exit_gate" in name:
                 if self.exit_gate_type != "lookahead":
@@ -725,12 +747,15 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
 
     def loop_graph_kv(self):
         """[layer][loop] -> the Attention module holding that loop's KV of the
-        layer (one module per layer with the folded layout); None when all
-        loops share one KV."""
+        layer (one module per layer with the folded layout; with
+        first_then_shared the later loops name the same module); None when
+        all loops share one KV."""
         layers = self.model.layers[self.model.start_layer : self.model.end_layer]
         if layers[0].self_attn.shared_kv:
             return None
-        return [list(layer.self_attn.attn) for layer in layers]
+        if layers[0].self_attn.folded_kv:
+            return [list(layer.self_attn.attn) for layer in layers]
+        return [[layer.self_attn.attn[m] for m in layer.self_attn.kv_module_of_loop] for layer in layers]
 
     def loop_graph_run(self, current_ut, n, state, positions, ctl, exit_out, kv_stage) -> None:
         """One loop on the first n rows of the static buffers, the same
@@ -783,12 +808,40 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
     ) -> torch.Tensor | IntermediateTensors:
         if loop_ctl is None:
             return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+        if self.model.exit_gate_type == "preloop":
+            loop_ctl = self.preloop_ctl(input_ids, inputs_embeds, loop_ctl)
         if self.loop_compact:
             return self.forward_compact(input_ids, positions, inputs_embeds, loop_ctl)
         hidden_states, self.last_exit_depth = self.model(
             input_ids, positions, intermediate_tensors, inputs_embeds, loop_ctl
         )
         return hidden_states
+
+    def preloop_ctl(self, input_ids, inputs_embeds, loop_ctl):
+        """The preloop gate (exit_gate_type "preloop"): every token whose
+        request sets an exit threshold runs exactly the first depth at which
+        the cumulative probability of the gate's distribution over depths
+        reaches the threshold (the last depth if none does), kept within the
+        request's min_loops and max_loops. That is the rule of the CDB paper's
+        engine (exit_policy.py, select_preloop_steps); the HF code of these
+        forks also keeps at least 2 loops, which is Ouro's default min_loops
+        here. The gate reads the token's embedding. Returned as the token's
+        max_loops, with the per-loop gate turned off."""
+        model = self.model
+        embeds = inputs_embeds if inputs_embeds is not None else model.embed_input_ids(input_ids.clamp(min=0))
+        logits, _ = model.preloop_exit_gate(embeds)
+        cdf = torch.softmax(logits.float(), dim=-1).cumsum(dim=-1)
+        threshold, min_loops, max_loops = loop_ctl.unbind(-1)
+        reached = cdf >= threshold.unsqueeze(-1)
+        last = torch.full_like(threshold, cdf.shape[-1] - 1)
+        steps = torch.where(reached.any(dim=-1), reached.float().argmax(dim=-1).float(), last)
+        depth = torch.minimum(torch.maximum(steps + 1, min_loops), max_loops)
+        active = threshold < 1.0
+        ctl = loop_ctl.clone()
+        ctl[:, 0] = torch.where(active, torch.full_like(threshold, 2.0), threshold)
+        ctl[:, 1] = torch.where(active, torch.minimum(min_loops, depth), min_loops)
+        ctl[:, 2] = torch.where(active, depth, max_loops)
+        return ctl
 
     def forward_compact(
         self,
@@ -826,18 +879,24 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
             )
             self.loop_state.log_loop_rows(self.last_loop_rows, graph_calls=graph_calls)
             return output
-        if self.loop_state.spec_pipeline or self.loop_state.spec_refill:
+        if self.loop_state.spec_pipeline or self.loop_state.spec_refill or self.loop_state.spec_chain:
             if self.loop_state.graph_step_ok(num_tokens):
+                if self.loop_state.spec_chain:
+                    output, self.last_exit_depth, self.last_loop_rows, ticks, counts = self.loop_state.run_chain_step(
+                        input_ids, positions
+                    )
+                    self.loop_state.log_loop_rows(self.last_loop_rows, on_graphs=True, ticks=max(ticks), req_ticks=ticks, chain=counts)
+                    return output
                 if self.loop_state.spec_refill:
                     output, self.last_exit_depth, self.last_loop_rows = self.loop_state.run_refill_step(
                         positions, loop_ctl
                     )
                     self.loop_state.log_loop_rows(self.last_loop_rows, on_graphs=True)
                     return output
-                output, self.last_exit_depth, self.last_loop_rows, substeps = self.loop_state.run_pipeline_step(
+                output, self.last_exit_depth, self.last_loop_rows, ticks = self.loop_state.run_pipeline_step(
                     input_ids, positions
                 )
-                self.loop_state.log_loop_rows(self.last_loop_rows, on_graphs=True, substeps=substeps)
+                self.loop_state.log_loop_rows(self.last_loop_rows, on_graphs=True, ticks=ticks)
                 return output
             # A step with a prompt chunk in it runs below, without the rows vLLM
             # added for proposals: their positions belong to the tokens in flight.
@@ -919,8 +978,14 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
                         attention = layer.self_attn
                         key, value = recorder.kv[attention.layer_idx]
                         key, value = key[exit_rows], value[exit_rows]
+                        written = {attention.kv_module_of_loop[loops_done - 1]}  # the exit loop's KV holds it already
                         for later_ut in range(loops_done, total_loops):
-                            later = attention.attn[0 if folded_kv else later_ut]
+                            module = attention.kv_module_of_loop[later_ut]
+                            if not folded_kv:
+                                if module in written:
+                                    continue
+                                written.add(module)
+                            later = attention.attn[module]
                             later.impl.do_kv_cache_update(
                                 later,
                                 key.view(-1, later.num_kv_heads, later.head_size),

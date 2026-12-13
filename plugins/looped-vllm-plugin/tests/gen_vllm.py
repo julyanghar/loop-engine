@@ -80,10 +80,16 @@ if __name__ == "__main__":
         draft_token_loops = 0  # self-speculation only: token-loops computed by the draft passes
         kept_rows = step_rows = 0  # rows that continued from a kept draft state; rows of all steps
         substeps = []
+        chain_counts = {}  # chain mode: screenings, cuts, groups started, ... summed over the steps
+        chain_decisions = []  # chain mode: (tokens vLLM accepted from the proposals, chain continued) per verification
         commits = {}  # request -> step number of every committed token (several per step with speculation)
         ours = {r["request_id"] for r in res}
         for line in open(trace):
             row = json.loads(line)
+            if "chain_decisions" in row:
+                if row["first_req_id"].rsplit("-", 1)[0] in ours:
+                    chain_decisions.extend((d["accepted"], d["continue"]) for d in row["chain_decisions"])
+                continue
             if "loop_rows" in row or "draft_rows" in row:
                 # warmup steps run on made-up requests: count only steps of our own requests
                 if row["first_req_id"].rsplit("-", 1)[0] in ours:
@@ -92,8 +98,10 @@ if __name__ == "__main__":
                         continue
                     token_loops = (token_loops or 0) + sum(row["loop_rows"])
                     kept_rows += row.get("kept_rows", 0)
-                    if "substeps" in row:  # pipeline self-speculation: sub-steps of every step
-                        substeps.append(row["substeps"])
+                    if "ticks" in row:  # pipeline self-speculation: ticks (one loop for every token in flight) of every step
+                        substeps.append(row["ticks"])
+                    for key, value in row.get("chain", {}).items():
+                        chain_counts[key] = chain_counts.get(key, 0) + value
                     step_rows += row["loop_rows"][0] if row["loop_rows"] else 0
                     steps += 1
                     graph_steps += bool(row.get("on_graphs"))
@@ -124,7 +132,10 @@ if __name__ == "__main__":
             result["kept_rows"] = kept_rows
             result["step_rows"] = step_rows
             if substeps:
-                result["substeps"] = substeps
+                result["ticks"] = substeps
+            if chain_decisions:
+                result["chain_counts"] = chain_counts
+                result["chain_decisions"] = chain_decisions
     json.dump(result, open(out, "w"))
     for r in res:
         print(repr(r["text"][:80]))

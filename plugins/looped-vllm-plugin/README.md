@@ -2,7 +2,7 @@
 
 这个目录是一个 vLLM 插件（`looped_vllm_plugin/`）加上它的等价性测试（`tests/`）和 decode 计时脚本（`bench/`）。代码最初是为 vLLM 0.34.0 写的，2026-12-11 搬到 0.35.0。
 
-**在 0.35.0 上验收过的范围见[下面一节](#在-0350-上的验收2026-12-11)。没列在里面的（MoE-Ouro、Loopie、Ouro 的 PP 在两段以上、TP、计时脚本）在 0.35.0 上还没有跑过。**
+**在 0.35.0 上验收过的范围见[下面一节](#在-0350-上的验收2026-12-11)、[多卡](#多卡在-0350-上的验收2026-12-11-晚ouro)和 [vLLM 自带的其它功能](#vllm-自带的其它功能在-looped-模型上2026-12-12)三节。没列在里面的（Ouro 的 PP 在两段以上、TP=4、Huginn 的 TP、两张卡上的 Huginn PP）在 0.35.0 上还没有跑过；计时脚本只冒烟跑过 `bench_decode.py`（见末尾“计时脚本”一节）。**
 
 ## 为什么是插件，不改 vLLM 本体
 
@@ -12,10 +12,11 @@ vLLM 0.35.0 不带这些模型：Ouro 的实现在 0.26.0 之后被移除，Hugi
 
 | 文件 | 内容 |
 |---|---|
-| [looped_vllm_plugin/\_\_init\_\_.py](looped_vllm_plugin/__init__.py) | 注册架构名：`OuroForCausalLM`、`OuroPPForCausalLM`、`RavenForCausalLM`（Huginn 的 HF 架构名）、`MoEOuroForCausalLM`、`LoopieForCausalLM`；另外按环境变量装几个实验用的钩子，不设环境变量时什么都不做 |
+| [looped_vllm_plugin/\_\_init\_\_.py](looped_vllm_plugin/__init__.py) | 注册架构名：`OuroForCausalLM`、`OuroPPForCausalLM`、`RavenForCausalLM`（Huginn 的 HF 架构名）、`HuginnPPForCausalLM`、`MoEOuroForCausalLM`、`LoopieForCausalLM`；另外按环境变量装几个实验用的钩子，不设环境变量时什么都不做 |
 | [looped_vllm_plugin/ouro.py](looped_vllm_plugin/ouro.py) | vLLM 0.18.0 的 `ouro.py` 搬过来，改动见下 |
 | [looped_vllm_plugin/ouro_pp.py](looped_vllm_plugin/ouro_pp.py) | Ouro 的流水并行（PP）版本，用 `hf_overrides={"architectures": ["OuroPPForCausalLM"]}` 切换 |
-| [looped_vllm_plugin/huginn.py](looped_vllm_plugin/huginn.py) | 对照 HF 的 `raven_modeling_minimal.py` 新写的。用的是普通线性层，开 TP 时不切权重，也没有 PP 支持 |
+| [looped_vllm_plugin/huginn.py](looped_vllm_plugin/huginn.py) | 对照 HF 的 `raven_modeling_minimal.py` 新写的。用的是普通线性层，开 TP 时不切权重；这个类没有 PP 支持 |
+| [looped_vllm_plugin/huginn_pp.py](looped_vllm_plugin/huginn_pp.py) | Huginn 的流水并行（PP）版本，按轮切段，用 `hf_overrides={"architectures": ["HuginnPPForCausalLM"]}` 切换；不支持轮数控制。见下面“Huginn 的流水并行”一小节 |
 | [looped_vllm_plugin/moe_ouro.py](looped_vllm_plugin/moe_ouro.py)、[loopie.py](looped_vllm_plugin/loopie.py) | 两个 looped MoE 模型 |
 | [looped_vllm_plugin/devmap.py](looped_vllm_plugin/devmap.py)、[eplb_ctl.py](looped_vllm_plugin/eplb_ctl.py)、[noop_allreduce.py](looped_vllm_plugin/noop_allreduce.py)、[fi_plan_fix.py](looped_vllm_plugin/fi_plan_fix.py)、[dbo_probe.py](looped_vllm_plugin/dbo_probe.py) | 实验用的钩子，都要设环境变量才生效。`fi_plan_fix.py` 修的问题 0.35.0 已经自带修复，它检测到以后不会再装。`dbo_probe.py` 在设了 `LOOPED_DBO_PROBE=1` 时打印 vLLM 0.35.0 的 `enable_dbo` 把哪些步切成了两半，计时时不要开 |
 | [run035.sh](run035.sh) | 不 `conda activate` 直接用 `vllm-0.35` 环境跑脚本，并把 `CUDA_HOME` 指到环境自带的 CUDA 13.2。环境不在默认位置时设 `VLLM_ENV` |
@@ -27,9 +28,18 @@ vLLM 0.35.0 不带这些模型：Ouro 的实现在 0.26.0 之后被移除，Hugi
 | [tests/self_spec/](tests/self_spec/) | 自投机的参照输出（vllm-rlt）、插件的输出、计时结果；`compare_all.py` 不用 GPU 就能重算 |
 | [tests/refill/](tests/refill/) | 补位的输出和计时结果；`compare_all.py` 不用 GPU 就能重算 |
 | [tests/wavefront/](tests/wavefront/) | 跨轮次分块 prefill 的参照输出（vllm-rlt）、插件的输出、计时结果；`compare_all.py` 不用 GPU 就能重算 |
+| [tests/pipeline_exit/](tests/pipeline_exit/)、[tests/chain/](tests/chain/)、[tests/redraft/](tests/redraft/) | 其余几种自投机（WaveFront 的提前退出、CopyLoop、LoopCache 方法 1）的输出；各有 `compare_all.py`，不用 GPU 就能重算 |
+| [tests/first_then_shared/](tests/first_then_shared/) | `first_then_shared` KV 布局的输出和 HF 参照；`compare_all.py` 不用 GPU 就能重算 |
+| [tests/preloop/](tests/preloop/) | `preloop` 退出头的输出；`compare_all.py` 不用 GPU 就能重算，`check_depths.py` 从权重算深度（要读权重文件） |
+| [tests/prompts_ouro_repeat.json](tests/prompts_ouro_repeat.json) | 4 条文字重复的 prompt（从 `prompts_ouro_long.json` 两条长 prompt 里各取两段，每段重复两遍半），抄上下文的自投机在这上面会抄对 |
 | [tests/time_decode_steps.py](tests/time_decode_steps.py)、[time_decode_steps_rlt.py](tests/time_decode_steps_rlt.py) | 量 decode 每步时间：前一个量插件，后一个用同样的办法量 vllm-rlt |
 | [tests/time_prefill.py](tests/time_prefill.py)、[time_prefill_rlt.py](tests/time_prefill_rlt.py) | 量小分块下的 prefill 时间：前一个量插件，后一个用同样的办法量 vllm-rlt |
-| [bench/](bench/) | decode 计时、profiler、拟合脚本。为 0.34.0 写的，0.35.0 上没跑过 |
+| [tests/check_prefix_cache.py](tests/check_prefix_cache.py) | 前缀缓存不改输出的检查（同一引擎跑三遍，对不开缓存的引擎） |
+| [tests/gen_hf_first_then_shared.py](tests/gen_hf_first_then_shared.py) | `first_then_shared` KV 布局的 HF 参照（官方代码，只换缓存对象） |
+| [tests/serve_client.py](tests/serve_client.py) | 给起好的 `vllm serve` 发 token id 形式的 prompt（全部同时发），结果存成和 `gen_vllm.py` 一样的格式，用来验 `vllm serve` 和独立副本 |
+| [tests/pd/](tests/pd/) | PD 分离 KV 往返的输出（`ExampleConnector`）；`compare_all.py` 不用 GPU 就能重算，`zero_store.py` 做负对照的存储 |
+| [tests/huginn_pp/](tests/huginn_pp/) | Huginn 流水并行的输出；`compare_all.py` 不用 GPU 就能重算 |
+| [bench/](bench/) | decode 计时、profiler、拟合脚本。为 0.34.0 写的，0.35.0 上只冒烟跑过 `bench_decode.py`（见末尾“计时脚本”一节） |
 
 ## Ouro 相对 vLLM 0.18.0 原文件改了什么
 
@@ -148,7 +158,7 @@ python tests/compare.py tests/out_huginn_hf_fp32.json tests/out_huginn_vllm035_f
 - **FlashInfer 和 FlashAttention 2 都不支持 float32**（FlashInfer 报 `dtype not supported`），float32 的模型 vLLM 0.35.0 自动选 Triton 后端；bfloat16 时默认是 FlashAttention 2。
 - **Triton 后端在 float32 下的点积用的是 TF32**（约 10 位尾数），每次 attention 的输出带约 4e-4 的相对误差，所以上表的 log 概率差在 0.004–0.008，不是 1e-4。设环境变量 `TRITON_F32_DEFAULT=ieee`（并换一个 `TRITON_CACHE_DIR`，免得用到按 TF32 编译好的缓存）以后是标准 float32，和 vllm-rlt 的 log 概率差降到 0.0000（见下一节）。
 - DBO 不能和 PP 一起开，0.35.0 的配置检查会拒绝。
-- 没有验的：Huginn、MoE-Ouro、Loopie 的多卡；TP=4、PP=4；独立副本和 PD。
+- MoE-Ouro、Loopie 的两卡、独立副本、PD、Huginn 的 PP 在下一节（12/12 补）。没有验的：TP=4、PP=4（只有两张卡）；Huginn 的 TP（两张卡上做不了，55 个注意力头不能被 2 整除）。
 
 重跑（`$G` 里放两张卡；`$M` 同上）：
 
@@ -161,6 +171,116 @@ python tests/compare.py tests/out_ouro_long_hf_fp32.json out_tp2.json
 ```
 
 输出文件：`tests/out_ouro_long_hf_fp32.json`（HF 参考，2026-12-11 用 `tests/gen_hf.py` 在 transformers 4.57 下生成）和 `tests/out_ouro_long_vllm035_fp32_*.json`。
+
+## vLLM 自带的其它功能在 looped 模型上（2026-12-12）
+
+**为什么有这一节。** 移植版要拿 vLLM 自带的部署方式当对照，每一项都要先确认在 looped 模型上没有算错（引擎方案 10.2 节的表）。前两节验了单卡、TP、TP 加 DBO、PP=2；这一节补其余几项。没有特别说明的都是 Ouro-1.4B、`prompts_ouro_long.json` 的 10 条 prompt 各 64 个 token。
+
+| 功能 | 怎么验 | 结果 |
+|---|---|---|
+| 异步调度 | bfloat16，原样模型，单卡，开对关 | 640 / 640，log 概率逐位相同。另外，0.35.0 的异步调度默认就是开的，上一节 TP=2、PP=2 那几项没有关它，所以“TP、PP 开着异步调度”也已经验过（都是 640 / 640） |
+| FP8 KV（`kv_cache_dtype="fp8"`） | bfloat16，原样模型，对 bfloat16 KV | 406 / 640，log 概率差最大 0.34；有损，第一次分叉多在前两名接近打平的位置（10 条里 1 条在差 0.19 处分叉）。Ouro 的权重里没有 KV 的缩放系数，用的是默认值 1 |
+| 前缀缓存 | 见下 | 见下 |
+| Ouro-2.6B 单卡 | float32，对 HF float32（transformers 4.57.6），`prompts_ouro.json` 的 8 条 prompt | Triton 点积用 IEEE 时 512 / 512，log 概率差最大 8.7e-6；用默认的 TF32 时 487 / 512，唯一的分叉在 HF 前两名只差 0.0034 的位置。输出 `tests/out_ouro26_*.json` |
+| MoE-Ouro、Loopie 单卡 | bfloat16，和 11/29 在 0.34 上同一套脚本、同一批 4 条 prompt、同一份参照（MoE-Ouro 是作者的 xLLM，Loopie 是 transformers） | 和 0.34 上的情况一样：每条 prompt 和参照在同一类位置分叉（前两名打平或只差一档量化）。0.35 对 0.34 的 vLLM 输出：MoE-Ouro 编译版 4 条里 3 条 32 / 32 相同，eager 版 2 条相同；Loopie 编译版 3 条、eager 版 3 条相同；其余 5 条分叉处 0.34 一侧前两名的 log 概率差是 0、0.125、0.125、0.125、0.25（bfloat16 在这个量级的一档是 0.125） |
+| MoE-Ouro、Loopie 两卡（PP=2、TP=2、EP=2） | 同上，GPU 3、7 | **不编译时 PP=2 和单卡逐位相同**（两个模型各 4 / 4 条，和 0.34 上一样；这套脚本一次交一条 prompt，PP 不改变每一层怎么算，所以必须逐位相同；几条一起交时 vLLM 的 PP 调度会把请求分成更小的组，见下面“Huginn 的流水并行”）。编译版 PP=2、TP=2、EP=2 对编译版单卡：MoE-Ouro 4 条里分别有 2、3、2 条全同，Loopie 分别有 3、3、1 条；分叉处单卡一侧前两名的 log 概率差在 0.125–1.125 之间。差值偏大的几处，推断是 bf16 求和顺序的差让某一层选到了别的专家（MoE 的专家选择是离散的），没有逐层核对 |
+| 独立副本（`vllm serve --data-parallel-size 2`） | 原样 Ouro-1.4B，float32（Triton 点积用默认的 TF32），GPU 5、7，`tests/serve_client.py` 把 10 条 prompt 同时发出去；参照是单卡 `vllm serve`、离线单卡和 HF。0.35.0 的离线 `LLM` 不支持 `data_parallel_size`，所以起服务 | 640 / 640（对单卡服务、离线单卡、HF 都是），log 概率差最大 3.3e-3、3.3e-3、4.4e-3，在 TF32 的误差范围里（单卡服务对 HF 是 5.1e-3）。两个副本都起来了；10 条请求各分到哪个副本没有记录（服务只跑了几秒，vLLM 每 10 秒才打一次统计）。输出 `tests/out_ouro_long_vllm035_fp32_serve_*.json`。前两次起服务时挑到的第二张卡都在那一分钟里被别人的任务占上，KV 检查失败，第三次才跑成 |
+| PD 分离 | vLLM 自带的测试连接器 `ExampleConnector`（P 把 KV 存成文件、D 读回来），一张卡上先 P 后 D，float32 | 原样模型和 `per_loop` 布局（含提前退出、按轮执行）下 D 和不分离时逐个相同（各 256 / 256），负对照通过；`folded` 布局不兼容。真正两张卡的 PD 要装 `nixl`，没跑。见下面“PD 分离”一小节 |
+| Huginn 的 TP | — | 两张卡做不了：Huginn 有 55 个注意力头，TP 的卡数要整除头数 |
+| Huginn 的 PP | 新写的 `HuginnPPForCausalLM`（按轮切段），PP=2 两段放在同一张卡上，float32 | 一次交一条时和原来的单段类逐位相同（512 / 512）；8 条一起交时 512 / 512、log 概率差 1.1e-5（推断是 vLLM 的 PP 调度把请求分成了更小的组）；对 HF 各 512 / 512。见下面“Huginn 的流水并行”一小节 |
+
+**Loopie 的一个现象（不是移植的问题）。** Loopie 的词表在权重里补齐到 152,064 行，后 128 行（id 151,936 以后）是补齐用的空行。参照（transformers）在 gsm8k0 第 8 个 token、sql0 第 26 个 token 处也把概率平均分给这 128 个 id（每个约 $e^{-4.85} \approx 1/128$），选了 151,955；vLLM 在同样位置选了 151,936。这是同分取哪个的差别，之后两边就分叉了。0.35 的 eager 版在 gsm8k0 第 25 个 token 处也出现了这种情况（第一名的 log 概率 −4.67，0.34 上是 −0.001），但选出的 token 和 0.34 一样。
+
+### 前缀缓存
+
+`tests/check_prefix_cache.py`：同一个引擎开前缀缓存，第一遍跑 10 条 prompt，第二遍原样再跑一遍（整块的部分从缓存取），第三遍跑“前半段相同、后半段不同”的 10 条（只有前半段的整块能从缓存取）；参照是不开前缀缓存的引擎跑同样的 prompt。比的是每条 prompt 的 64 个 token 是否全同。
+
+| 设置 | 精度 | 第二遍（整块从缓存取 8,256 个 token 时） | 第三遍 |
+|---|---|---|---|
+| 原样模型（编译、CUDA 图） | float32，IEEE | 10 / 10 条全同 | 10 / 10 |
+| 原样模型 | bfloat16 | 8 / 10 | 10 / 10 |
+| 按轮执行 + `folded` + 按轮录图，阈值 0.5、最少 2 轮 | float32，IEEE | 10 / 10 | 10 / 10 |
+| 按轮执行 + `per_loop` + 按轮录图，阈值 0.5、最少 2 轮 | float32，IEEE | 10 / 10 | 10 / 10 |
+| `shared` 布局，阈值 0.5、最少 2 轮 | float32，IEEE | 8 / 10 | 8 / 10 |
+
+- float32 下，原样模型和按轮执行（含提前退出）开前缀缓存都不改输出。bfloat16 的 2 条不同是舍入：用了缓存以后 prompt 剩下的部分换了一种切法算，kernel 的行数不同。
+- **`shared` 布局开前缀缓存会改输出，这是这个布局本身的性质，不是缓存的错。** `shared` 下一个 token 存的 K/V 是它最后一轮写的，后面的 token 读到的是什么取决于 prompt 怎么切块（上面“轮数控制”一节的“三点要知道”）；从缓存取的块是上一条请求按它自己的切法算的。
+- 两个按轮执行的设置第二遍只命中 3,776 和 3,392 个 token：为了让 float32 的 KV 放得下把 `max_model_len` 设成 5,120，KV 池小，一部分块被挤掉了。原样模型那一行命中 8,256 个。
+- 第三遍是“前半段相同、后半段不同”，只有前半段的整块能命中（原样模型 4,096 个 token）。
+
+### PD 分离：KV 从 P 搬到 D（2026-12-12 晚）
+
+**为什么这样验。** PD 分离是两个实例：P（prefill 实例）算完 prompt，把 KV 交给 D（decode 实例），D 接着生成。looped 模型在这里要确认的是：KV 搬过去以后，D 接着算出来的和不分离时一样。looped 模型特别的地方是一层不止一个 Attention 模块（原样的 Ouro-1.4B 每轮一个，共 24 × 4 = 96 个），连接器要把每个模块的 KV 都搬对；开轮数控制时，提前退出的 token 在后几轮的模块里存的是它退出那一轮的 K/V，也要原样搬过去。这些和 KV 走哪条传输路径（网卡、NVLink、文件）无关。
+
+vLLM 0.35.0 自带的跨卡连接器都要另装软件：`NixlConnector` 要 `nixl` 包，本机 vllm-0.35 环境没装；0.34 上用过的 `P2pNcclConnector` 在 0.35.0 里已经删掉了。所以这里用 vLLM 自带的测试连接器 `ExampleConnector`：P 把每条 prompt 的 KV 按 Attention 模块存成文件，D 读回来写进自己的分页 KV。P、D 在同一张卡上先后跑。**真正两张卡、走网络或 NVLink 的 PD 没有跑，要先装 `nixl`。**
+
+**怎么验。** P 和 D 用同一套设置、同一个存储目录各跑一遍 `gen_vllm.py`（Ouro-1.4B，float32，Triton 点积用 IEEE）：
+
+- P：每条请求第一次被排进来的那一步，存下 prompt 的 KV（长度向下取整到 KV 块大小的倍数，这里一块是 64 个 token），同时照常生成 64 个 token。存 KV 不改计算，所以 P 的输出就是不分离时的输出。
+- D：读回每条 prompt 前“长度减 1”个 token 的 KV（同样向下取整到 64 的倍数），只算 prompt 剩下的几十个 token，再生成 64 个 token。`prompts_ouro_repeat.json` 的 4 条 prompt 是 750、500、625、300 个 token，D 读回 704、448、576、256 个（日志里 `Inject KV cache of ... tokens`）。
+- 比 D 对 P：token、被选中 token 的 log 概率，开轮数控制时还有每个 token 的退出轮数。
+- 负对照：把 P 存下的 KV 全换成 0，再跑一遍 D。D 真用了读回来的 KV，输出就该变；如果 D 其实自己把 prompt 重算了，输出不会变。
+
+| 设置（没写的都是 `prompts_ouro_repeat.json` 的 4 条，共 256 个 token） | D 对 P：相同的 token | log 概率差最大 | 退出轮数相同的 prompt |
+|---|---|---|---|
+| 原样模型，eager | 256 / 256 | 2.3e-7 | — |
+| 原样模型，编译加 CUDA 图（vLLM 默认） | 256 / 256 | 3.4e-7 | — |
+| 原样模型，`prompts_ouro_long.json` 的 10 条（一次交一条，共 640 个 token） | 640 / 640 | 2.2e-5 | — |
+| 负对照：存下的 KV 全换成 0 | 2 / 256 | — | — |
+| 轮数控制，每个 token 算满 4 轮再取退出那一轮，`per_loop`，阈值 0.5、最少 2 轮 | 256 / 256 | 3.4e-7 | 4 / 4 |
+| 按轮执行，`per_loop`，同上 | 256 / 256 | 1.2e-7 | 4 / 4 |
+| 按轮执行，`folded`，按轮录图，同上 | 65 / 256 | 2.1 | 0 / 4 |
+
+- 原样模型和 `per_loop` 布局（含提前退出、按轮执行）经过 KV 往返后和不分离时逐个相同。负对照 256 个 token 里只有 2 个在第一次分叉前，说明 D 确实用了读回来的 KV。
+- **`folded` 布局和连接器不兼容。** 连接器按 vLLM 的块号读写每个 Attention 模块的 `kv_cache`。`folded` 的模块把 vLLM 的一块拆成 4 块（第 $d$ 轮放在第 $4b+d$ 块，见 `FoldedAttention`），连接器按块号 $b$ 读到的是别的块、别的轮的内容，而且只有四分之一（存下的文件 745 MB，`per_loop` 是 3.0 GB）。要用 PD 就用 `per_loop` 布局；`folded` 要配连接器得改连接器或这个模块，没做。
+- **`ExampleConnector` 只在请求第一次被排进来的那一步存 KV，所以 prompt 必须一步算完。** 10 条长 prompt 一起交时总长 8,451 个 token，超过每步预算 8,192，3,300 个 token 那条在 P 的第一步没有整条排进去，存下的 KV 长度（3,200 个 token）和 D 要读的（3,264 个）对不上，D 报错。改成一次交一条以后每条都在一步里算完，就是上表那一行：两条长 prompt 读回 4,992 和 3,264 个 token，8 条短的不到一块（64 个 token），什么也不读、D 自己算。差值 2.2e-5 出在 3,300 个 token 那条，推断是舍入：D 只重算最后 36 个 token，kernel 的行数和 P 一次算 3,300 行时不同（没有逐个 kernel 核对）。这是这个测试连接器的限制；NIXL 这类连接器在 prompt 算完以后按块传，按设计不受这个限制（没验）。
+- 这一项只验对错，不计时（KV 经过文件，时间没有意义）。
+- 结果在 `tests/pd/`：`compare_all.py` 重算上表，`zero_store.py` 是负对照用的“把存储里的张量全换成 0”。
+
+重跑（`$G` 里放一张卡；`$S` 是一个空目录；P、D 是同一条命令跑两遍，第一遍存 KV，第二遍读）：
+
+```bash
+IEEE="TRITON_F32_DEFAULT=ieee TRITON_CACHE_DIR=$HOME/tmp/triton-cache-ieee"
+KV="{\"enforce_eager\": true, \"async_scheduling\": false, \"max_num_batched_tokens\": 2048, \"kv_transfer_config\": {\"kv_connector\": \"ExampleConnector\", \"kv_role\": \"kv_both\", \"kv_connector_extra_config\": {\"shared_storage_path\": \"$S\"}}}"
+env $G $IEEE ./run035.sh tests/gen_vllm.py $M/Ouro-1.4B tests/prompts_ouro_repeat.json out_P.json float32 8192 '{}' "$KV"
+env $G $IEEE ./run035.sh tests/gen_vllm.py $M/Ouro-1.4B tests/prompts_ouro_repeat.json out_D.json float32 8192 '{}' "$KV"
+python tests/compare.py out_P.json out_D.json
+python tests/pd/zero_store.py $S $S-zero     # 负对照：把 KV 里 $S 换成 $S-zero 再跑一遍 D
+# 开轮数控制：hf_overrides 换成 '{"loop_control": true}'（按轮执行再加 "loop_compact": true），最后加一个参数 '{"exit_threshold": 0.5, "min_loops": 2}'；
+# 要比退出轮数时再设 LOOPED_EXIT_TRACE=<文件>
+```
+
+### Huginn 的流水并行（2026-12-12 晚）
+
+**为什么另写一个类。** 原来的 `HuginnForCausalLM` 在每张卡上都建全部模块，也没有声明支持 PP，vLLM 开 `pipeline_parallel_size > 1` 时直接拒绝。Huginn 的 TP 在两张卡上做不了（55 个注意力头），两张卡上能用的多卡部署就只剩 PP。所以照 Ouro 的做法（`ouro_pp.py`）另写了 `HuginnPPForCausalLM`（[huginn_pp.py](looped_vllm_plugin/huginn_pp.py)），用 `hf_overrides={"architectures": ["HuginnPPForCausalLM"]}` 切换，不传就还是原来的类。原来的 `huginn.py` 只改了一处：Attention 模块的列表里允许空位（别的段负责的轮），原来的类不会用到空位。
+
+**怎么切。** 按轮切段：32 轮用 vLLM 的 `get_pp_indices` 分，PP=2 时第一段算第 0–15 轮、第二段算第 16–31 轮。第一段另外算 embedding、2 个 prelude 块和初始状态，最后一段另外算 `ln_f`、2 个 coda 块和 `lm_head`。每段都放 4 个 core 块和 adapter 的权重（每一轮都要用），但只为本段的轮建 Attention 模块，所以每段只给自己的轮分 KV（两段各 66 个 Attention 模块）。段之间传两个张量：状态 $x$ 和 prelude 的输出 $e$（每一轮的 adapter 都要读 $e$）。不支持轮数控制（开 `loop_control` 时报错）。
+
+**怎么验。** 第二张卡一直被别人的任务占着，所以两段放在同一张卡上（GPU 7，`OURO_PP_DEVICE_MAP=0,0`，见 `devmap.py`）。切得对不对只取决于模型代码，和两段在不在同一张卡上无关；段之间照样走 NCCL 传张量。float32，Triton 点积用 IEEE，`init_scale` 设 0（初始状态全零，结果确定），`prompts_huginn.json` 的 8 条 prompt 各 64 个 token。参照是原来的单段类（同样设置）和 HF float32。
+
+| 对比 | 相同的 token | log 概率差最大 |
+|---|---|---|
+| PP=1 对原来的类，eager | 512 / 512 | 0（逐位相同） |
+| PP=2 对原来的类，eager，一次交一条 | 512 / 512 | 0（逐位相同） |
+| PP=2 对原来的类，eager，8 条一起交 | 512 / 512 | 1.1e-5 |
+| PP=2 对原来的类，编译加 CUDA 图，8 条一起交 | 512 / 512 | 8.3e-6 |
+| 上面各项（含原来的类自己）对 HF float32 | 各 512 / 512 | 1.3e-5 至 1.8e-5 |
+
+- 一次交一条时 PP=2 和单段逐位相同：PP 不改变任何一个块怎么算。
+- 8 条一起交时差 1e-5，推断是 vLLM 0.35.0 的 PP 调度造成的：它在 PP 下把较轻的 prefill 负载按段数切成几个小批（`vllm/v1/core/sched/pp_utils.py` 的 `PPMicrobatchCap`），好让每一段都有活干，于是请求分成更小的组跑，kernel 的行数和单段时不同，舍入也就不同。这是读代码加上“一次交一条就逐位相同”得出的，没有逐步核对每一步的行数。
+- 真正两张卡上的 PP 没跑；按这里的结果，换成两张卡只改变段之间的张量走哪条路。
+- 结果在 `tests/huginn_pp/`（`compare_all.py` 重算上表）。
+
+重跑（`$G` 里放一张卡，两段都放在这张卡上；有两张空卡时去掉 `OURO_PP_DEVICE_MAP`、`NCCL_MULTI_RANK_GPU_ENABLE`、`gpu_memory_utilization` 和 `kv_cache_memory_bytes`，`$G` 里放两张卡）：
+
+```bash
+IEEE="TRITON_F32_DEFAULT=ieee TRITON_CACHE_DIR=$HOME/tmp/triton-cache-ieee"
+SAME="OURO_PP_DEVICE_MAP=0,0 NCCL_MULTI_RANK_GPU_ENABLE=1"
+PP2='"pipeline_parallel_size": 2, "distributed_executor_backend": "mp", "gpu_memory_utilization": 0.45, "kv_cache_memory_bytes": 4294967296'
+env $G $IEEE ./run035.sh tests/gen_vllm.py $M/huginn-0125 tests/prompts_huginn.json out_single.json float32 1024 '{"init_scale": 0.0}' '{"enforce_eager": true, "async_scheduling": false, "one_by_one": true}'
+env $G $IEEE $SAME ./run035.sh tests/gen_vllm.py $M/huginn-0125 tests/prompts_huginn.json out_pp2.json float32 1024 '{"init_scale": 0.0, "architectures": ["HuginnPPForCausalLM"]}' "{\"enforce_eager\": true, \"async_scheduling\": false, \"one_by_one\": true, $PP2}"
+python tests/compare.py out_single.json out_pp2.json     # 一次交一条：应逐位相同
+```
 
 ## 轮数控制：提前退出、每条请求的轮数、KV 布局（2026-12-11 至 12-12）
 
@@ -272,13 +392,46 @@ python tests/compare.py tests/out_ouro_long_hf_fp32.json out_tp2.json
 - **插件原来的退出 gate 在 TP 下形状不对**（用了按输入维度切分的线性层，而 gate 读的是每张卡上都完整的隐状态）。以前 gate 没被调用，所以没暴露。已改成每张卡各存一份。
 - **两个引擎对 `shared` 的 prefill 定义不同**（见上面“三点要知道”）。
 
+### 循环开始前就定深度的退出头 `preloop`（2026-12-12 补）
+
+Loop-SGLang 版的 Ouro-1.4B 权重（本机 `KristianS7-Ouro-1.4B`）除了 lookahead 头，还带一个 `preloop_exit_gate`：一个线性层，读 token 的 embedding，输出 4 个深度上的概率。深度在算第 1 轮之前就定了，所以不用每轮停下来看 gate。CDB 论文的引擎支持它（`looped_cdb/continuous_depth_batching/exit_policy.py` 的 `select_preloop_steps`），规则是：累计概率第一次达到阈值的那个深度，一个都达不到就取最后一个，再夹在 `min_loops` 和 `max_loops` 之间。
+
+用法：`hf_overrides` 里加 `"exit_gate_type": "preloop"`，请求照常带 `exit_threshold`（和 `min_loops`）。实现上是在 forward 开头把每个 token 的深度算出来，当成它的 `max_loops`，同时关掉每轮的 gate（`OuroForCausalLM.preloop_ctl`），所以按轮执行、按轮录图、`folded`、TP 都不用改。现在不能和自投机同开（自投机在 forward 里自己开始新 token，那些 token 的深度也得从这个头来）。
+
+验收（float32，Triton 点积用 IEEE；10 条 prompt 各 64 个 token；结果在 [tests/preloop/](tests/preloop/)）：
+
+- **深度对不对：用权重直接算。** 拿 run 生成的 token，从权重文件里读 embedding 和 `preloop_exit_gate`，用 float64 按上面的规则算每个 token 该跑几轮，和 run 记下的退出轮数比：阈值 0.5、最少 2 轮 630 / 630 相同；阈值 0.3、最少 1 轮 630 / 630 相同。（第一个生成的 token 来自 prompt，跑满 4 轮，不算在内。）
+- **按轮执行不改输出。** 以“每个 token 都算满 4 轮、按深度取输出”为参照：按轮执行（eager）、`per_loop` 按轮录图、`folded` 按轮录图、TP=2 加 `folded` 按轮录图，token 都是 640 / 640，10 条 prompt 的退出轮数全同，实际算的“行 × 轮”和这些深度要算的逐项相等（阈值 0.5 时 35,758，阈值 0.3 时 35,484）。
+- 阈值 0.5、最少 2 轮时，630 个 token 里 566 个跑 3 轮、64 个跑 4 轮；阈值 0.3、最少 1 轮时 220 个跑 2 轮、400 个跑 3 轮、10 个跑 4 轮。
+
+没有和别的引擎比 token：Loop-SGLang 没有这个头，CDB 论文的引擎这次没有跑。
+
+### 第四种 KV 布局 `first_then_shared`（2026-12-12 补）
+
+CDB 论文的引擎（`looped_cdb/kv_cache_policy.py`）除了“每轮一份”“缺的轮抄退出那一轮”“所有轮共用一份”，还有第四种：第 $d$ 轮（从 0 数）写第 $\min(d, S-1)$ 份 KV。$S$ 默认 2，就是第 1 轮单独一份，第 2、3、4 轮共用一份（读、写都是这一份，后写的覆盖先写的）。这样每层只要 $S$ 份 KV，不随轮数增长。
+
+用法：`hf_overrides` 里 `"loop_kv_layout": "first_then_shared"`，份数用 `"loop_kv_slots"`（2 到轮数之间）。实现上每层建 $S$ 个 Attention 模块，第 $d$ 轮用第 $\min(d, S-1)$ 个；按轮录图时共用模块的几轮共用一张图；有 token 提前退出时，它退出那一轮的 K/V 只补写进后面那些轮用到的、和退出那一轮不同的模块（共用的那一份它在退出那一轮已经写过）。
+
+验收（结果在 [tests/first_then_shared/](tests/first_then_shared/)）：参照是 HF 官方代码只换了缓存对象（[tests/gen_hf_first_then_shared.py](tests/gen_hf_first_then_shared.py)，和 `shared` 布局的参照同一个写法），一次交一条、每块 2,048 个 token，float32。
+
+| 设置 | 对谁比 | token | log 概率差最大 | 行 × 轮（实际 / 应该） |
+|---|---|---|---|---|
+| 2 份，每个 token 算满 4 轮 | HF | 640 / 640 | 2.0e-5 | — |
+| 3 份，每个 token 算满 4 轮 | HF | 640 / 640 | 7.0e-6 | — |
+| 2 份，按轮执行 | HF | 640 / 640 | 2.0e-5 | 36,324 / 36,324 |
+| 2 份，按轮录图 | HF | 640 / 640 | 2.0e-5 | 36,324 / 36,324 |
+| 2 份，阈值 0.5、最少 2 轮，按轮执行 | 插件算满 4 轮 | 640 / 640，退出轮数 640 / 640 | 0 | 35,352 / 35,352 |
+| 2 份，阈值 0.5、最少 2 轮，按轮录图 | 同上 | 640 / 640，退出轮数 640 / 640 | 0 | 35,352 / 35,352 |
+| 3 份，阈值 0.2、最少 2 轮，按轮录图 | 同上 | 640 / 640，退出轮数 640 / 640 | 0 | 35,294 / 35,294 |
+
+带提前退出的几行只和插件自己比，因为 HF 没有提前退出。最少轮数取 2（Ouro 的默认值）：这时退出的 token 至少写过一次共用的那一份，和 CDB 引擎（退出时不补写）的结果一样；最少 1 轮、并且在第 1 轮就退出的 token，插件会把它第 1 轮的 K/V 补写进共用的那一份，CDB 引擎不补写（那一格留着旧值），两边不一样。
+
 ### 还没做的
 
 - 省计算：见下一节“按轮执行”（不补位的部分已做，补位还没做）。
 - PP：`OuroPPForCausalLM` 没接轮数控制。
-- Huginn 的 `shared` 布局、Huginn 的 TP。
-- Ouro 作者分支里的另一个头 `preloop_exit_gate`（循环开始前预测深度），权重加载时跳过了。
-- MoE-Ouro、Loopie。
+- Huginn 的 `shared` 布局。Huginn 的 TP 在两张卡上做不了：它有 55 个注意力头，TP 的卡数必须整除头数（只能是 5、11、55）。
+- MoE-Ouro、Loopie 的轮数控制。
 
 ### 重跑
 
@@ -556,7 +709,7 @@ LLM(model, enforce_eager=True,
 | $K=2$，$d=1$ | 640 / 640，640 / 640 | 1,425 / 1,425 | 是 |
 | $K=8$，$d=1$ | 640 / 640，640 / 640 | 1,050 / 1,050 | 是 |
 
-$K=4$、$d=1$ 时平均每个 token 1.67 个子步（不开投机相当于 4 个）。10 条一起交、TP=2 加 10 条一起交，token 也都是 640 / 640。bfloat16（一次交一条，对插件不开投机）：381 / 640，5 处分叉都在两个最高分 token 只差一档量化的地方。
+$K=4$、$d=1$ 时平均每个 token 1.67 个子步（不开投机相当于 4 个）。（12/12 下午起流水式按“一拍一轮”记数，结果文件里叫 `ticks`；固定轮数时 $d=2$ 的拍数正好是这里子步数的 2 倍，见“其余五种自投机”一节。）10 条一起交、TP=2 加 10 条一起交，token 也都是 640 / 640。bfloat16（一次交一条，对插件不开投机）：381 / 640，5 处分叉都在两个最高分 token 只差一档量化的地方。
 
 **几条请求一起跑时现在没有收益。** 一步要等这一步里最慢的那条请求交出 token。10 条一起交、$K=4$、$d=1$：63 个 decode 步一共用了 240 个子步，平均每步 3.8 个，和不开投机的 4 个几乎一样（一条一条交时是 1.67 个）。原因是 10 条里几乎每一步都有一条刚作废重来，要 4 个子步，其余 9 条陪着等（它们在算的 token 这时会继续往前算，但这一步只能交一个）。vllm-rlt 没有这个问题，它的调度不把请求绑在同一步里。
 
@@ -581,9 +734,32 @@ $K=4$、$d=1$ 时平均每个 token 1.67 个子步（不开投机相当于 4 个
 ### 还没做的
 
 - 流水式一步交多个 token（见上）。
-- 按温度采样起草（vllm-rlt 的同步分块式支持）。现在草稿是取最大值，请求开了温度时 vLLM 仍会正确核对，只是接受得少。
 - 带 prompt 分块的步里，验证行不接着算；流水式在这种步里不推进在算的 token。
 - Huginn。
+
+### 按温度起草（2026-12-12 补）
+
+vllm-rlt 的分块式对开了温度的请求是这样做的：草稿按浅轮分布在请求的温度下抽样，验证时按 $\min(1, p/q)$ 的概率接受（$p$ 是满轮数的分布，$q$ 是起草的分布），被拒的位置从 $\max(0, p-q)$ 归一化后抽样。这样输出仍是满轮数模型的样本，草稿被接受的机会比“草稿取最大值”大。
+
+vLLM 0.35.0 自己就支持这种核对：投机解码配置里 `"draft_sample_method": "probabilistic"`，草稿来源把起草时的 logits 存进 vLLM 的 `DraftLogitsCache`，拒绝采样器就会按 $p/q$ 核对。插件的做法：开了这个选项时，起草那一步不再取最大值，而是调用 vLLM 自己的起草采样函数（`gumbel_sample`，带请求的温度和种子），它同时把起草的 logits 写进缓存。贪心请求仍取最大值。只在分块式里有（流水式、补位、chain 模式不交这种草稿）。
+
+```python
+speculative_config={"method": "loop_self", "num_speculative_tokens": 4, "draft_sample_method": "probabilistic",
+                    "speculator_options": {"draft_loops": 2}}
+```
+
+**验收：输出分布不能变。** 带温度的输出逐个比没有意义（随机数用法不同），所以比分布：同一条 prompt（`prompts_ouro.json` 第 1 条），温度 1，每次生成 3 个 token，采 4,000 次（种子 0–3,999 或换一段），bfloat16，开投机的几组是分块式 $K=2$、$d=1$。参照是插件不开投机、种子 100,000 起的那一组。“总变差”是两组 4,000 个样本的经验分布之差（$\frac12\sum_x |P(x)-Q(x)|$），同一个正确采样器换种子得到的数就是抽样噪声的大小。
+
+| 和参照比的那一组 | 第 1 个 token 的总变差 | 第 2 个 | 第 3 个 | 前两个 token 合起来 | 卡方检验（前两个合起来） |
+|---|---|---|---|---|---|
+| 不开投机，种子 0 起（噪声的大小） | 0.065 | 0.087 | 0.165 | 0.157 | p = 0.65 |
+| 按温度起草，种子 0 起 | 0.064 | 0.088 | 0.167 | 0.156 | p = 0.48 |
+| 按温度起草，种子 200,000 起 | 0.067 | 0.085 | 0.174 | 0.145 | p = 0.56 |
+| 草稿取最大值，种子 0 起 | 0.065 | 0.091 | 0.167 | 0.154 | p = 0.59 |
+
+两种起草和不开投机分不出来（总变差都在噪声的大小，卡方检验 p 在 0.48–0.59）。4,000 个样本能看出的偏差有限：总变差的噪声在 0.06–0.17，比它小的系统偏差看不出来。贪心请求不受这个选项影响：开着它跑 $K=4$、$d=2$ 的贪心验收，token 640 / 640、每步交的 token 数 10 / 10 条相同、被接受的草稿 464 / 464，和 vllm-rlt 一样。结果在 `tests/self_spec/temperature/`；在这个目录里跑 `python compare_dist.py dist_plain_b.json dist_plain_a.json dist_prob_a.json dist_prob_b.json dist_greedydraft_a.json` 重算上表（第一个文件是参照）。不要拿种子也从 0 起的 `dist_plain_a.json` 当参照：第 1 个 token 是 prefill 那一步抽的，和投机无关，种子相同时几乎每次都抽到同一个 token（总变差 0.006），看起来“更像”，其实是两组样本不独立。
+
+**草稿确实被接受得多了。** 温度 1、种子 0，10 条 prompt 各 64 个 token，$K=4$、$d=2$，float32：按温度起草时 210 个 decode 步里一共接受了 420 个草稿（平均每次核对 2.0 个）；草稿取最大值时 308 个 decode 步接受了 322 个（平均 1.05 个）。两组的 token 不一样（随机数用法不同），所以只比步数和接受数。
 
 ### 重跑
 
@@ -849,6 +1025,163 @@ python tests/wavefront/compare_all.py     # 用仓库里存的结果把上面的
 
 `gen_vllm.py` 的结果里多了一个 `eager_step_calls`（不走图的模型调用次数）。
 
+## 其余五种自投机：WaveFront、LoopSpec、CopyLoop、LoopCache、Late Entry（2026-12-12）
+
+**为什么有这一节。** 移植版要包含有公开代码的自投机做法。这五种都是论文配套的代码，各自跑在自己写的 HF 或 SGLang 实现上，一次只处理一条请求。这一节说每一种在插件里对应什么、做到了哪一步、怎么验的。
+
+**先说验收的缺口：五个原实现一次都没有跑。** 2026-12-12 下午执行这几个刚下载的仓库的代码时，Claude Code 的自动权限检查拒绝了两次。所以下面的验收只做到两件事：
+
+- 输出不能变：token（开提前退出时还有每个 token 的退出轮数）和同样设置下不开投机的输出逐个相同。参照是 vllm-rlt，或者插件自己不开投机。
+- 调度和原实现的规则一致：规则是读原实现的代码得到的（每一项都写了出处）。CopyLoop 一项用每一步的决定重算它的调度应该花几拍，再和插件实际花的拍数比。
+
+原实现自己的计数（拍数、接受数）还没有和插件的比。驱动脚本已经写好，在本机 `~/tmp/loop-engine-exit/refdrv/`（没进仓库），放行以后就能跑。
+
+| 方法 | 草稿从哪来 | 插件里怎么用 | 状态 |
+|---|---|---|---|
+| WaveFront | 每个 token 算完前 $d$ 轮就读出下一个 token，相邻 token 错开一轮同时推进 | 流水式 `"mode": "pipeline"`，$K$ = 轮数 ÷ $d$；它的另一种调度（先起草再验证）就是分块式 | 原有，补了提前退出，改成一拍一轮 |
+| LoopSpec | 同上，另在更深一轮再读一次，不同就多开一个分支 | 只开第一读出时就是流水式；第二读出没做 | 部分 |
+| CopyLoop | 从上下文里抄一段接在后面，浅轮筛一遍，满轮验证 | 新的 `"mode": "chain"` | 做了 |
+| LoopCache | 方法 1：流水式，每一拍都重新读出、需要时改稿；方法 2、3：全体每拍只读一轮的 KV | 方法 1：流水式加 `"redraft_margin"`；方法 2、3 没做 | 部分 |
+| Late Entry | 新 token 只跑后几轮，用占位行起草，前几轮以后补算；要作者微调过的权重 | 没做 | 没做 |
+
+下面的验收都是 float32（Triton 点积用 IEEE），`prompts_ouro_long.json` 的 10 条 prompt 各生成 64 个 token；CopyLoop 另用 `prompts_ouro_repeat.json`（4 条，每条是一段长 prompt 里的文字重复两遍半，抄的东西会对）。“一拍”是一次调用：所有在算的 token 各推进一轮。
+
+### WaveFront：流水式就是它，补了提前退出
+
+读 WaveFront 的代码（`src/decoding/scheduler.py` 的 `generate_wavefront_dynamic`，`src/decoding/ouro_blocks.py` 的 `R_dyn`）：每一拍所有在算的 token 各推进一轮；一个 token 算完第 $d$ 轮（它叫 `T_draft`）就读出下一个 token，下一拍开始算；最老的 token 算满轮数时核对后一个 token，对就留着，不对就丢掉后面的全部，从正确的 token 重来。这和 vllm-rlt 的流水式是同一个规则，在算的 token 最多是 轮数 ÷ $d$ 个，所以对应插件的流水式取 $K$ = 轮数 ÷ $d$（Ouro：$d=1$ 时 $K=4$，$d=2$ 时 $K=2$）。它的另一种调度 `generate_draft_then_verify`（先用前 $d$ 轮连着起草 $K$ 个，再一起算满）就是分块式：多算了第 $K$ 个草稿自己的浅轮，接受的 token 不变。
+
+补了两处，都照 WaveFront 的代码：
+
+- **一拍一轮。** 原来流水式的一个“子步”是 $d$ 轮。现在一拍一轮，token 算到第 $d$ 轮才读出。不开提前退出时两者一样：$d=2$ 时 630 个 token 用了 1,416 拍，正好是原来 708 个子步的 2 倍，每个 token 都对得上。开了提前退出，一个 token 作废重来时下一拍就开始，不必等到下一个 $d$ 轮的边界，这是 WaveFront 的做法。`gen_vllm.py` 的结果里这一项现在叫 `ticks`。
+- **提前退出**（WaveFront 代码里的 adaptive-total-T）。在算的 token 按请求自己的退出设置在某一轮退出，那一轮的 K/V 当场写进后面几轮的 KV，然后停着等，直到它是最老的。一个 token 如果恰好在它该读出的那一轮退出，就不读出（WaveFront 也是这样）。现在流水式下请求可以带 `exit_threshold`、`min_loops`、`max_loops`。
+
+验收（参照是 vllm-rlt 不开投机的同一设置；lookahead 头那一项的参照是插件不按轮执行）：
+
+| 怎么交 | 设置 | token | 退出轮数 | 拍数 |
+|---|---|---|---|---|
+| 一次一条，$K=4$，$d=1$ | 固定 4 轮 | 640 / 640 | 640 / 640 | 1,050（和 vllm-rlt 流水式的子步逐个相同） |
+| 一次一条，$K=4$，$d=2$ | 固定 4 轮 | 640 / 640 | 640 / 640 | 1,416（÷2 = 708，和 vllm-rlt 逐个相同） |
+| 一次一条，$K=4$，$d=1$ | 阈值 0.5，最少 1 轮 | 640 / 640 | 640 / 640 | 966 |
+| 一次一条，$K=4$，$d=1$ | 阈值 0.2，最少 1 轮 | 640 / 640 | 640 / 640 | 898 |
+| 一次一条，$K=2$，$d=2$ | 阈值 0.5，最少 1 轮 | 640 / 640 | 640 / 640 | 1,361 |
+| 一次一条，$K=2$，$d=2$ | 阈值 0.2，最少 1 轮 | 640 / 640 | 640 / 640 | 1,122 |
+| 10 条一起，$K=4$，$d=1$ | 四种设置混合 | 640 / 640 | 640 / 640 | 214 |
+| 10 条一起，$K=4$，$d=1$ | 阈值 0.5，最少 2 轮 | 640 / 640 | 640 / 640 | 208 |
+| 10 条一起，$K=2$，$d=2$ | 四种设置混合 | 640 / 640 | 640 / 640 | 217 |
+| 10 条一起，$K=4$，$d=1$ | 最多 3 轮 | 640 / 640 | 640 / 640 | 171 |
+| 10 条一起，$K=4$，$d=1$ | 晚一轮生效，阈值 0.5 | 640 / 640 | 640 / 640 | 236 |
+| 10 条一起，$K=4$，$d=1$ | lookahead 头，阈值 0.5，最少 1 轮 | 640 / 640 | 640 / 640 | 204 |
+| TP=2，10 条一起，$K=4$，$d=1$ | 四种设置混合 | 640 / 640 | 640 / 640 | 211 |
+
+“拍数”是整次运行的调用次数，10 条一起时一拍里有所有请求的行。一次一条、阈值 0.5、最少 1 轮时，630 个 token 用 966 拍，固定 4 轮时是 1,050 拍：提前退出让最老的 token 早一点交出来。
+
+### LoopSpec：只开第一读出就是流水式，第二读出没做
+
+读 LoopSpec 的代码（`sglang_recurrent/loopspec/pipeline.py`、`executor.py`）：一个周期所有行各推进 $K$ 轮（它的 $K$ 是 `--first`，Ouro 用 1），算完第 $K$ 轮读出第一候选、马上开下一个位置，最老的行算满轮数时提交它自己的结果。只开第一候选（配置 `1`）时，这和流水式 $d=1$、$K=4$ 是同一个调度。
+
+配置 `1:2` 在第 2 轮再读一次（第二候选），和第一候选不同就在同一个位置另开一行，算出来一棵树：Ouro 上一条请求最多 7 行，同一个位置可能有两个以上的候选 token，每个候选往后还各有自己的后代。**这一项没做**，原因是 KV：每个候选在每一轮都要有自己那个位置的 K/V，后代要读的是自己祖先的那一份。vLLM 的分页 KV 给一条请求的每个位置只有一个槽，块的粒度是 16 个 token，没法给单个 token 换槽。要做得有树状 attention 掩码，或者分支时把整块 KV 复制一份、之后每一轮都同步写；两种都要另外写 kernel 或者大量复制。
+
+### CopyLoop：`"mode": "chain"`
+
+**它是什么**（读 CopyLoop 的代码：`src/copyloop/_backends/ouro14/sglang_recurrent/loopspec/chain_pipeline.py`、`lookup_chain.py`；Apache-2.0）。流水式里在算的单位从一个 token 变成一组：组头一个 token，后面接最多 `chain_k` 个从上下文里抄来的 token。抄的规则：在“prompt + 已经生成的 token + 组头”这串 token 里，取最后 4 个（找不到再试 3、2、1 个）往前找最近一次出现，把它后面的最多 `chain_k` 个 token 抄过来。
+
+- 一组的每个 token 占一行，同一组的行在同一次调用里，后面的行能看到前面的行刚写的同一轮 K/V。
+- 一组算完前 $d$ 轮时筛一遍：第 $i$ 行在这一轮的预测和第 $i+1$ 行的 token 不同，就在第 $i$ 行截断，后面的丢掉。第 $i$ 行的预测成为下一组的组头，再抄一段接上，下一拍开始算。
+- 最老的一组算满轮数时提交：从组头开始逐个核对，提交“前面都对的那些 + 第一个不对的位置上满轮数的结果”（全对就多交一个）。全对、并且下一组的组头正好等于多交的那个 token，下一组接着用；否则在算的全部丢掉，从刚提交的 token 重来。
+
+**怎么接进 vLLM 的。** 和补位一样借投机解码的记账：每步把最老一组抄来的那几个 token 当草稿交给 vLLM，vLLM 下一步把“组头 + 这些 token”排成这条请求的前几行；模型算完以后把这一组每一行满轮数的结果放在对应的行上，vLLM 自己的采样器去核对、提交。所以“提交哪些 token”是 vLLM 定的，插件只负责算。筛选如果截掉了已经交给 vLLM 的草稿，就把 vLLM 那几行的草稿改成 -1，vLLM 就不会接受它们。在算的组最多占 $4 \times (\text{chain\_k}+1) = 28$ 个位置，vLLM 只给 $1+K$ 个位置预留 KV，所以要 `num_speculative_tokens` 至少 27（`chain_k=6`、$d=1$ 时）。
+
+```python
+LLM(model, enforce_eager=True, async_scheduling=False,
+    hf_overrides={"loop_control": True, "loop_compact": True, "loop_graphs": True, "loop_kv_layout": "folded"},
+    speculative_config={"method": "loop_self", "num_speculative_tokens": 27,
+                        "speculator_options": {"mode": "chain", "draft_loops": 1, "chain_k": 6}})
+```
+
+`draft_loops` 是筛选深度 $d$（CopyLoop 的 `--first`，Ouro 用 1），`chain_k` 是最多抄几个（Ouro-1.4B 用 6，Thinking 模型用 2），`"screen": false` 关掉筛选。要求 `num_speculative_tokens` ≥ (轮数 ÷ $d$) × (`chain_k` + 1) − 1。只对贪心请求抄；带温度的请求每步一个 token，不抄。
+
+验收（参照：长 prompt 用 vllm-rlt 固定 4 轮；重复文本和带温度那一项用插件不开投机）。“核对”是每次最老一组算满时的那次核对（每个 decode 步一次，加上 prompt 结束的那一步）；“抄来被接受”是每次核对里 vLLM 接受了几个抄来的 token。“调度对得上”一栏：用每一步“接着用 / 重来”的决定，按 CopyLoop 的规则重算到下一次核对要几拍（接着用是 $d$ 拍，重来是 4 拍），和实际花的拍数逐条比。
+
+| prompt | 怎么交、设置 | token | 拍数 | 核对次数（接着用的） | 抄来被接受 0、1、2…6 个的次数 | 调度对得上 |
+|---|---|---|---|---|---|---|
+| 长 | 一次一条，`chain_k` 6，$d=1$ | 640 / 640 | 940 | 530（384） | 472、29、15、8、2、1、3 | 10 / 10 |
+| 长 | 一次一条，`chain_k` 2，$d=1$ | 640 / 640 | 955 | 545（399） | 479、33、33 | 10 / 10 |
+| 长 | 一次一条，`chain_k` 6，$d=2$ | 640 / 640 | 1,184 | 524（442） | 465、29、15、8、1、3、3 | 10 / 10 |
+| 长 | 10 条一起，`chain_k` 6，$d=1$ | 640 / 640 | 214 | 532（359） | 474、30、15、7、2、1、3 | — |
+| 长 | 10 条一起，不筛 | 640 / 640 | 229 | 525（192） | 466、30、15、7、1、2、4 | — |
+| 长 | 10 条一起，温度 0.8（不抄） | 640 / 640 | 252 | 640（0） | 640 次都是 0 | — |
+| 长 | TP=2，10 条一起 | 640 / 640 | 214 | 532（359） | 和单卡相同 | — |
+| 重复 | 一次一条，`chain_k` 6，$d=1$ | 256 / 256 | 48 | 40（36） | 4 次 0 个，36 次 6 个 | 4 / 4 |
+| 重复 | 一次一条，不筛 | 256 / 256 | 48 | 40（36） | 同上 | 4 / 4 |
+| 重复 | 一次一条，$d=2$ | 256 / 256 | 80 | 40（36） | 同上 | 4 / 4 |
+| 重复 | 4 条一起 | 256 / 256 | 12 | 41（35） | 5 次 0 个，36 次 6 个 | — |
+| 重复 | TP=2，4 条一起 | 256 / 256 | 12 | 41（35） | 同上 | — |
+
+怎么读：
+
+- 长 prompt 上抄来的 token 大多不对：一次一条、`chain_k` 6 时筛了 476 组，其中 449 组被截断；530 次核对里 472 次一个抄来的都没被接受。即便如此，630 个 token 用 940 拍，比流水式的 1,050 拍少：抄错的那组在筛选时就截断了，下一组从浅轮的预测接着走，和流水式一样。
+- 重复文本上抄得准：40 次核对里 36 次 6 个全被接受，一次一条 252 个 token 只用了 48 拍（流水式每个 token 至少 1 拍）。
+- 带温度的请求不抄、每步一个 token，输出和不开投机时逐个相同（同一个随机种子）。
+
+限制：
+
+- 一条请求每步有 28 行，按轮的图最多 512 行，所以一步最多 18 条请求能走图；更多时这一步走 eager，不抄，每条请求只交一个 token（输出仍然对，只是没有加速）。
+- vLLM 每步对 $28 \times$ 请求数那么多行算 logits、做采样，大部分行是空的；补位一节已经看到 $K$ 大时请求多就很亏。
+- 需要 `async_scheduling=False`。
+
+### LoopCache：方法 1 是流水式加改稿，方法 2、3 没做
+
+LoopCache 按 prompt 长度选方法：短于 8,192 个 token 用方法 1（`--method auto`），我们的测试 prompt 都在这个范围里。
+
+**方法 1**（读 LoopCache 的代码：`loopcache/dynamic.py`、`loopcache/kernels/dynamic_schedule.py`；MIT）。Ouro 上同时最多 5 个 token 在算（对应 $K=4$）。和 WaveFront 不同的是：每一拍，所有已经算了至少 $d$ 轮的 token 都读出一次；从最老的往后看，第一个“读出和它后面那个 token 不同、而且读出的 logit 比后面那个 token 的 logit 高出至少 margin”的 token，把它后面的全部丢掉、在它后面接上它的读出；最后一个 token 只要算过 $d$ 轮、后面有空位就接一个。一拍只处理最靠前的一处。插件里是流水式加一个选项：
+
+```python
+speculative_config={"method": "loop_self", "num_speculative_tokens": 4,
+                    "speculator_options": {"mode": "pipeline", "draft_loops": 1, "redraft_margin": 0.125}}
+```
+
+margin 0.125 是 LoopCache 在 Ouro 上方法 1 的默认值；margin 0 是“不同就改”。
+
+| prompt | 怎么交、设置 | token | 退出轮数 | 拍数 |
+|---|---|---|---|---|
+| 长 | 一次一条，margin 0.125 | 640 / 640 | 640 / 640 | 907 |
+| 长 | 一次一条，margin 0 | 640 / 640 | 640 / 640 | 921 |
+| 长 | 10 条一起，margin 0.125 | 640 / 640 | 640 / 640 | 218 |
+| 长 | 一次一条，margin 0.125，阈值 0.5，最少 1 轮 | 640 / 640 | 640 / 640 | 865 |
+| 长 | 10 条一起，margin 0.125，四种设置混合 | 640 / 640 | 640 / 640 | 185 |
+| 长 | TP=2，10 条一起，margin 0.125 | 640 / 640 | 640 / 640 | 218 |
+| 重复 | 一次一条，margin 0.125 | 256 / 256 | 256 / 256 | 264 |
+
+一次一条、固定 4 轮时 907 拍，流水式（WaveFront 的规则）是 1,050 拍：草稿在更深的轮上被改对，作废重来的次数少了。LoopCache 不提前退出；带提前退出的两行是插件自己的组合，参照是同样设置下不开投机的输出。
+
+**方法 2、3 没做。** 它们的做法是：一个周期 4 拍，第 $c$ 拍所有行都读第 $c$ 轮的 KV，这样每一拍整批只读一份 KV。为此每个在算的 token 有两行：一行“精确行”从第 1 轮算起、每拍算的正好是这一拍的那一轮，写主 KV；另一行“草稿行”算它自己那一轮、却读这一拍那一轮的 KV，不写主 KV，同一拍里草稿行之间互相读刚算出的 K/V。每 4 拍按精确行提交一次。插件缺两样东西：草稿行“算第 $s$ 轮、读第 $c$ 轮”的 KV 槽位规则，以及草稿行不写主 KV、却要互相看见的临时 K/V 区。两样都要改 attention 的读写，不是换个调度能做到的。
+
+### Late Entry：没做
+
+Late Entry 要作者微调过的权重（`Xalphinions/ouro-1.4b-late-entry`，本机没有）。它的做法和插件现有的东西差得最远：新 token 从后几轮直接用 embedding 进入，读上下文同一轮的 KV；草稿来自 `<|mask|>` 占位行，占位行和验证行在同一次调用里按格子形状的掩码互相看；已提交的位置在之后几步里补算前几轮、覆盖临时 KV；读出是几轮 logits 按门控加权混合，不是最后一轮；它的 Wake 模式还会撤回几步之前已经提交的 token。插件要补的是：同一槽位先写临时 KV 再被精确值覆盖、一条请求在一次调用里拆成几段 query 各带掩码、跨步保存每个位置的隐状态、混合读出、以及 vLLM 侧“没验完的 token 先别交出去”。
+
+### 还没做的
+
+- 原实现都没跑：拍数、接受数这些计数还没有和原实现比（驱动脚本见上）。
+- LoopSpec 的第二候选、LoopCache 的方法 2 和 3、Late Entry（原因见上）。
+- 以上几种都只在 Ouro 上；Huginn 没有 `folded` 布局。
+- chain 模式下一步最多 18 条请求走图。
+
+### 重跑
+
+```bash
+# CopyLoop（chain 模式），一次一条；长 prompt
+env $G VLLM_KV_CACHE_LAYOUT=LBHNC LOOPED_EXIT_TRACE=trace.jsonl TRITON_F32_DEFAULT=ieee TRITON_CACHE_DIR=<新目录> ./run035.sh tests/gen_vllm.py \
+  $M/Ouro-1.4B tests/prompts_ouro_long.json out.json float32 8192 \
+  '{"loop_control": true, "loop_compact": true, "loop_graphs": true, "loop_kv_layout": "folded"}' \
+  '{"enforce_eager": true, "max_num_batched_tokens": 2048, "async_scheduling": false, "one_by_one": true, "speculative_config": {"method": "loop_self", "num_speculative_tokens": 27, "speculator_options": {"mode": "chain", "draft_loops": 1, "chain_k": 6}}}' '{}'
+# 流水式加提前退出：speculator_options {"mode": "pipeline", "draft_loops": 1}，num_speculative_tokens 4，最后一个参数换成 '{"exit_threshold": 0.5, "min_loops": 1}'
+# LoopCache 方法 1：再加 "redraft_margin": 0.125
+python tests/chain/compare_all.py; python tests/pipeline_exit/compare_all.py; python tests/redraft/compare_all.py     # 不用 GPU
+```
+
+`gen_vllm.py` 在 chain 模式下的结果多了 `chain_counts`（筛选、截断、新开的组）和 `chain_decisions`（每次核对 vLLM 接受了几个抄来的 token、是否接着用下一组）。
+
 ## 计时脚本
 
-`bench/` 下的脚本是为 0.34.0 写的，说明见各脚本开头的注释；0.35.0 上还没有跑过。`bench_decode.py` 往结果文件里**追加**，重跑同一个配置前先把旧文件挪走。`CUDA_DEVICE_ORDER=PCI_BUS_ID` 不能省：脚本用 `CUDA_VISIBLE_DEVICES` 的数字去查 NVML，只有按总线编号时两边的卡号才保证一致。
+`bench/` 下的脚本是为 0.34.0 写的，说明见各脚本开头的注释。0.35.0 上只冒烟跑过 `bench_decode.py`（2026-12-12，Ouro-1.4B，4 轮，bfloat16，GPU 7，不锁频）：7 个配置都跑通，每步时间 14.3 ms（1 条请求、300 个 token 的 prompt）到 47.5 ms（12 条、3,000 个 token），功耗 287–300 W，贴着 300 W 的上限；结果没有放进仓库。`profile_step.py`、`fit.py`、`exit_upper_bound.py` 在 0.35.0 上没跑过。`bench_decode.py` 往结果文件里**追加**，重跑同一个配置前先把旧文件挪走。`CUDA_DEVICE_ORDER=PCI_BUS_ID` 不能省：脚本用 `CUDA_VISIBLE_DEVICES` 的数字去查 NVML，只有按总线编号时两边的卡号才保证一致。

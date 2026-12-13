@@ -33,7 +33,7 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.sequence import IntermediateTensors
 
-from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.model_executor.models.utils import AutoWeightsLoader, PPMissingLayer
 
 from .ouro import LoopExitState
 
@@ -77,7 +77,9 @@ class HuginnAttention(nn.Module):
         self.proj = nn.Linear(n_embd, n_embd, bias=False)
 
         # vLLM allocates one KV cache layer per Attention module and orders
-        # them by the single integer found in `prefix`.
+        # them by the single integer found in `prefix`. A None entry (a round
+        # run by another pipeline stage, see huginn_pp.py) gets no module and
+        # no KV on this stage.
         self.kv_attn = nn.ModuleList(
             Attention(
                 self.n_head,
@@ -87,6 +89,8 @@ class HuginnAttention(nn.Module):
                 cache_config=cache_config,
                 prefix=f"transformer.layers.{layer_id}.attn",
             )
+            if layer_id is not None
+            else PPMissingLayer()
             for layer_id in kv_layer_ids
         )
 
