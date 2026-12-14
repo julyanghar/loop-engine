@@ -1,0 +1,7 @@
+{"model": "ouro", "rounds": 4, "B": 1, "T": 300, "n_out": 737, "window_s": 10.56, "n_steps": 736, "step_ms": 14.343, "tok_per_s": 69.7, "util": 100, "power_w": 287.1, "nvml_samples": 474}
+{"model": "ouro", "rounds": 4, "B": 8, "T": 300, "n_out": 601, "window_s": 11.0, "n_steps": 598, "step_ms": 18.359, "tok_per_s": 435.8, "util": 100, "power_w": 289.1, "nvml_samples": 497}
+{"model": "ouro", "rounds": 4, "B": 32, "T": 300, "n_out": 415, "window_s": 12.03, "n_steps": 408, "step_ms": 29.417, "tok_per_s": 1087.8, "util": 100, "power_w": 299.7, "nvml_samples": 546}
+{"model": "ouro", "rounds": 4, "B": 64, "T": 300, "n_out": 297, "window_s": 11.78, "n_steps": 285, "step_ms": 41.207, "tok_per_s": 1553.1, "util": 100, "power_w": 299.2, "nvml_samples": 529}
+{"model": "ouro", "rounds": 4, "B": 1, "T": 3000, "n_out": 529, "window_s": 9.85, "n_steps": 528, "step_ms": 18.649, "tok_per_s": 53.6, "util": 100, "power_w": 292.3, "nvml_samples": 439}
+{"model": "ouro", "rounds": 4, "B": 4, "T": 3000, "n_out": 392, "window_s": 9.9, "n_steps": 386, "step_ms": 25.568, "tok_per_s": 156.4, "util": 100, "power_w": 298.7, "nvml_samples": 441}
+{"model": "ouro", "rounds": 4, "B": 12, "T": 3000, "n_out": 213, "window_s": 9.32, "n_steps": 195, "step_ms": 47.525, "tok_per_s": 252.5, "util": 100, "power_w": 299.2, "nvml_samples": 414}

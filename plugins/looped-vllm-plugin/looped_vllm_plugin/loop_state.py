@@ -29,7 +29,9 @@ the model's number of loops. Huginn's: no early exit, min_loops 1.
 Whole-request loop count (what the unmerged vLLM PRs #63150 / #69214 do for
 Dory): {"loops": 2} runs every token of the request, prompt included, for
 exactly that many loops. The result equals the model loaded with that many
-loops. It cannot be combined with the keys above.
+loops. It cannot be combined with the keys above, and a count below the model's
+is refused while prefix caching is on (the KV such a request leaves behind is
+incomplete, and vLLM would hand it to later requests with the same prompt).
 
 Replay (vllm-rlt's "trace" exit mode): {"exit_trace": [4, 3, 3, 2, ...]} gives the
 exit depth of every output token of the request, by output index. The gate is
@@ -172,6 +174,8 @@ class LoopedModelState(DefaultModelState):
         # (the model's row state of its tokens).
         self.wavefront = bool(getattr(model, "loop_wavefront", False))
         self.wave = {}
+        # Prefix caching reuses KV blocks by token content alone; see the "loops" check in add_request.
+        self.prefix_caching = bool(vllm_config.cache_config.enable_prefix_caching)
         if self.wavefront:
             if not (self.use_graphs and self.fold):
                 raise ValueError("loop_wavefront needs loop_compact, loop_graphs and the folded KV layout")
@@ -330,6 +334,15 @@ class LoopedModelState(DefaultModelState):
             if len(args) > 1 or not 1 <= loops <= self.total_loops:
                 raise ValueError(
                     f"loops must be in [1, {self.total_loops}] and cannot be combined with other loop keys"
+                )
+            if self.prefix_caching and loops < self.total_loops:
+                # The blocks such a request leaves in the prefix cache hold no KV for the loops it
+                # skipped. vLLM matches cached blocks by token content, so a later request with the
+                # same prompt and more loops would read them: its output was silently wrong
+                # (2026-12-13: 9 of 64 tokens right, see the README).
+                raise ValueError(
+                    f"loops below the model's {self.total_loops} needs enable_prefix_caching=False: with prefix "
+                    "caching, a later request with the same prompt would reuse KV that was never computed"
                 )
             self.req_whole_loops[req_index] = loops
         if "exit_trace" in args:
