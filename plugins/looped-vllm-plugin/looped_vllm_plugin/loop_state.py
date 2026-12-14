@@ -258,6 +258,14 @@ class LoopedModelState(DefaultModelState):
             # The speculation modes start tokens inside the forward; their depth
             # would have to come from the preloop gate there too.
             raise ValueError("the preloop exit gate cannot be combined with self-speculation yet")
+        if (
+            self.spec_drafts
+            and getattr(spec, "draft_sample_method", "greedy") == "probabilistic"
+            and (self.spec_pipeline or self.spec_refill or self.spec_chain)
+        ):
+            # Only the block mode hands vLLM draft logits to verify against; the
+            # other modes would silently fall back to greedy proposals.
+            raise ValueError("draft_sample_method=probabilistic is only for the block mode of loop_self")
         self.step_req_id = None  # one request id of the current step; None in dummy runs
 
     def add_request(self, req_index, new_req_data):
@@ -281,6 +289,12 @@ class LoopedModelState(DefaultModelState):
         self.req_trace.pop(req_index, None)
         self.req_whole_loops[req_index] = 0
         self.wave.pop(req_index, None)
+        resumed = len(new_req_data.prefill_token_ids) - len(new_req_data.prompt_token_ids or [])
+        if resumed > 0 and self.trace_path:
+            # The request was preempted after `resumed` output tokens and starts
+            # over: vLLM recomputes the prompt and those tokens as one prefill.
+            with open(self.trace_path, "a") as f:
+                f.write(json.dumps({"resumed": new_req_data.req_id, "generated": resumed}) + "\n")
         if self.wavefront and "loops" in args:
             raise ValueError("loop_wavefront does not support a whole-request loop count")
         if self.spec_chain:
@@ -356,8 +370,11 @@ class LoopedModelState(DefaultModelState):
             ).astype(np.float32)
         if self.req_trace:
             # A decode step feeds generated token number g (0-based) and
-            # produces output number g + 1.
-            generated = input_batch.num_computed_tokens_np[:n] - input_batch.prefill_len_np[:n]
+            # produces output number g + 1. g is counted from the end of the
+            # user's prompt, not of the prefill: after a preemption vLLM starts
+            # the request over with the tokens generated so far in the prefill,
+            # and the trace must go on where it was.
+            generated = input_batch.num_computed_tokens_np[:n] - req_states.prompt_len.np[req_index]
             for i in range(n):
                 trace = self.req_trace.get(int(req_index[i]))
                 if trace is not None and not prefilling[i]:

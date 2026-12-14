@@ -10,7 +10,12 @@ extra_args_json goes into SamplingParams.extra_args of every request, e.g. '{"ex
 prompt (cycled if shorter). An entry {"exit_trace_from": "<result file>"} replays the exit depths
 recorded for the same prompt in that file.
 With LOOPED_EXIT_TRACE=<file> in the environment, the exit depth of every generated token is read
-back from that file and saved as "exit_depths"."""
+back from that file and saved as "exit_depths".
+For the preemption tests (tests/preempt): the extra key "priorities" in llm_kwargs_json gives one
+priority per prompt (cycled; needs "scheduling_policy": "priority"); a prompts file may carry its own
+per-prompt "extra_args" and "max_tokens" lists; with "disable_log_stats": false every result gets
+"num_preemptions" (vLLM's count), and a request the plugin saw restarted with output so far gets
+"resumed_at" (the number of output tokens it had at every restart)."""
 import json
 import os
 import sys
@@ -42,9 +47,17 @@ if __name__ == "__main__":
     )
     one_by_one = llm_kwargs.pop("one_by_one", False)
     temperature = llm_kwargs.pop("temperature", 0.0)
+    # "priorities": one priority per prompt (cycled if shorter), for scheduling_policy="priority".
+    priorities = llm_kwargs.pop("priorities", None)
     kwargs.update(llm_kwargs)  # llm_kwargs may override the defaults above
     llm = LLM(**kwargs)
     per_prompt = extra_args if isinstance(extra_args, list) else [extra_args]
+    # The prompts file may carry its own per-prompt "extra_args" and "max_tokens" lists
+    # (used by tests/preempt: every prompt there continues a request from where it was preempted).
+    prompts_file = json.load(open(prompts_json))
+    if "extra_args" in prompts_file:
+        per_prompt = prompts_file["extra_args"]
+    max_tokens = prompts_file.get("max_tokens", [64])
     sp = []
     for i in range(len(prompt_ids)):
         args = per_prompt[i % len(per_prompt)]
@@ -52,13 +65,18 @@ if __name__ == "__main__":
             args = {"exit_trace": json.load(open(args["exit_trace_from"]))["results"][i]["exit_depths"]}
         sp.append(
             SamplingParams(
-                temperature=temperature, seed=0 if temperature else None, max_tokens=64, logprobs=5, ignore_eos=True,
-                extra_args=args,
+                temperature=temperature, seed=0 if temperature else None, max_tokens=max_tokens[i % len(max_tokens)],
+                logprobs=5, ignore_eos=True, extra_args=args,
             )
         )
     start = time.perf_counter()
     if one_by_one:
         outs = [llm.generate([{"prompt_token_ids": p}], [s])[0] for p, s in zip(prompt_ids, sp)]
+    elif priorities:
+        outs = llm.generate(
+            [{"prompt_token_ids": p} for p in prompt_ids], sp,
+            priority=[priorities[i % len(priorities)] for i in range(len(prompt_ids))],
+        )
     else:
         outs = llm.generate([{"prompt_token_ids": p} for p in prompt_ids], sp)
     generate_seconds = time.perf_counter() - start
@@ -71,6 +89,9 @@ if __name__ == "__main__":
             for step in c.logprobs
         ]
         res.append({"token_ids": list(c.token_ids), "top_logprobs": top, "text": c.text, "request_id": o.request_id})
+        # How often vLLM preempted the request; only known when the engine collects stats (disable_log_stats=False).
+        if getattr(o, "metrics", None) is not None and hasattr(o.metrics, "num_preemptions"):
+            res[-1]["num_preemptions"] = o.metrics.num_preemptions
     if trace:
         # The worker knows a request as "<request_id>-<random suffix>".
         depths = {}
@@ -83,9 +104,13 @@ if __name__ == "__main__":
         chain_counts = {}  # chain mode: screenings, cuts, groups started, ... summed over the steps
         chain_decisions = []  # chain mode: (tokens vLLM accepted from the proposals, chain continued) per verification
         commits = {}  # request -> step number of every committed token (several per step with speculation)
+        resumed = {}  # request -> output tokens it had each time vLLM restarted it after a preemption
         ours = {r["request_id"] for r in res}
         for line in open(trace):
             row = json.loads(line)
+            if "resumed" in row:
+                resumed.setdefault(row["resumed"].rsplit("-", 1)[0], []).append(row["generated"])
+                continue
             if "chain_decisions" in row:
                 if row["first_req_id"].rsplit("-", 1)[0] in ours:
                     chain_decisions.extend((d["accepted"], d["continue"]) for d in row["chain_decisions"])
@@ -113,9 +138,14 @@ if __name__ == "__main__":
         speculative = "speculative_config" in kwargs
         for r in res:
             n = len(r["token_ids"])
-            # With speculation the last step may commit tokens past max_tokens; they are not returned.
-            assert len(depths[r["request_id"]]) >= n if speculative else len(depths[r["request_id"]]) == n
-            r["exit_depths"] = depths[r["request_id"]][:n]
+            if r["request_id"] in resumed:
+                # A preempted request: keep what was logged, for tests/preempt to check.
+                r["resumed_at"] = resumed[r["request_id"]]
+                r["exit_depths_logged"] = len(depths.get(r["request_id"], []))
+            else:
+                # With speculation the last step may commit tokens past max_tokens; they are not returned.
+                assert len(depths[r["request_id"]]) >= n if speculative else len(depths[r["request_id"]]) == n
+            r["exit_depths"] = depths.get(r["request_id"], [])[:n]
             if speculative:
                 # tokens committed by each step, in order: 1 for the step that ends the prompt,
                 # then accepted proposals + 1 for every verification step

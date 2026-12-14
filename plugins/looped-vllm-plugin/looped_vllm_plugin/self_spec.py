@@ -131,8 +131,8 @@ class LoopSelfSpeculator(BaseSpeculator):
             # here, only the rows and the KV reserved for them.
             drafts.fill_(-1)
             return drafts
-        if self.draft_logits is not None and (state.spec_pipeline or state.spec_refill or state.spec_chain):
-            raise ValueError("probabilistic drafting is only for the block mode")
+        # Block mode from here on. draft_sample_method="probabilistic" with another
+        # mode is refused when the engine starts (LoopedModelState.__init__).
         sampling = None if self.draft_logits is None else (temperature, seeds, self.draft_logits)
         state.draft(input_batch, num_sampled, last_sampled, self.req_states.num_computed_tokens.gpu, drafts, sampling)
         return drafts

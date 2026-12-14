@@ -447,6 +447,21 @@ class OuroPPForCausalLM(nn.Module, SupportsLoRA, SupportsPP):
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
 
+        # 轮数控制、按轮执行、别的 KV 布局、跨轮次分块 prefill 只在 OuroForCausalLM 里实现。
+        # 这里不拦的话，这些 hf_overrides 会被悄悄忽略：每个 token 跑满轮数，请求带的退出设置不起作用。
+        ignored = [
+            key
+            for key in ("loop_control", "loop_compact", "loop_graphs", "loop_wavefront", "loop_exit_delay")
+            if getattr(config, key, False)
+        ]
+        if getattr(config, "loop_kv_layout", "per_loop") != "per_loop":
+            ignored.append("loop_kv_layout")
+        if ignored:
+            raise NotImplementedError(
+                f"OuroPPForCausalLM does not support {', '.join(ignored)}: "
+                "every token runs all loops and per-request exit settings would be ignored"
+            )
+
         self.config = config
         self.quant_config = quant_config
         self.model = OuroPPModel(
