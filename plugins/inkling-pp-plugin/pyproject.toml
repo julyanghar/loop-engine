@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "inkling-pp-plugin"
 version = "0.1.0"
-description = "Pipeline-parallel (PP) variant of Inkling 2 Mini for vLLM nightly (E11, 11/29)"
+description = "Pipeline-parallel (PP) variant of Inkling 2 Mini for vLLM (written on a nightly of 2026-11-29, checked on 0.35.0)"
 
 [project.entry-points."vllm.general_plugins"]
 inkling_pp = "inkling_pp_plugin:register"

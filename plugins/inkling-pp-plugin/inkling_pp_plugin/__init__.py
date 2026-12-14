@@ -10,6 +10,10 @@ vLLM 在每个进程（前端、EngineCore、worker）里通过 pyproject.toml �
 assert 直接失败）、tokenizer 模式（原名才用 "inkling"）、breakable CUDA graph（DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES 只列原名）。
 保留原名、只换类，这几处行为和原类完全一样。
 卸载：/home/yilin/anaconda3/envs/vllm-nightly/bin/pip uninstall -y inkling-pp-plugin
+
+2026-12-13：在 vLLM 0.35.0 上原样可用，代码没有改。0.35.0 自带的类仍然写死了 pipeline_parallel_size == 1，
+按架构名判断的那几处也还在，所以用法不变（INKLING_PP=1）。验收见 tests/results_035/（compare.md 是 0.35.0 内部的比较，cross.md 是对 nightly 的比较），
+重跑用 tests/run_numcheck_035.sh。
 """
 import os
 
