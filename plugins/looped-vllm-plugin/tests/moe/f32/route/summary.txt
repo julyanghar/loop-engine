@@ -1,0 +1,22 @@
+calls per run: 1224 (TP=2 rank 0: 1224); the first 72 are vLLM's warm-up runs on dummy input
+the request: prompt of 3000 tokens = 36 MoE calls, then 31 decode steps of 36 calls; 8 experts per token
+
+== one card against TP=2, nothing forced
+decisions (call x token): 109116; with a different expert set: 1999 (1.8%)
+margin on one card: median 0.0273, 1st percentile 0.000321, smallest 1.22e-06; below 1e-5: 34
+tokens with a different expert set, per MoE call of the prompt: [0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 3, 4, 6, 20, 18, 35, 28, 47, 56, 56, 58, 70, 72, 100, 114, 107, 126, 110, 118, 142, 100, 123, 123, 136, 105, 115]
+decode: 4 of 1116 decisions differ
+first call with a difference: MoE call 8 of the prompt; decisions before it, all identical: 21000
+  token 1395: margin 2.38e-06 on one card, 5.96e-08 on TP=2
+    one card chose [11, 22, 26, 38, 84, 96, 105, 112]
+    TP=2 chose     [11, 22, 38, 84, 96, 105, 108, 112]
+how far the two runs' margins are apart before that call: median 2.38e-07, largest 6.2e-06
+
+== expert sets forced to the one-card record (weights from the run's own router scores)
+one card replaying itself: forced rows 0 (MoE call, rows): []; decisions still different afterwards: 0; recomputed weights against vLLM's on the request's calls: largest difference 1.8e-07
+TP=2 replaying one card: forced rows 1 (MoE call, rows): [(8, 1)]; decisions still different afterwards: 0; recomputed weights against vLLM's on the request's calls: largest difference 1.8e-07
+
+== outputs against the one-card run (32 tokens)
+one card replaying itself    same tokens: True; positions with bit-identical top-5 log-probs: 32/32; top-1 log-prob gap: largest 0, median 0
+TP=2                         same tokens: True; positions with bit-identical top-5 log-probs: 0/32; top-1 log-prob gap: largest 0.036, median 0.00045
+TP=2 replaying one card      same tokens: True; positions with bit-identical top-5 log-probs: 0/32; top-1 log-prob gap: largest 6.4e-06, median 2.2e-06

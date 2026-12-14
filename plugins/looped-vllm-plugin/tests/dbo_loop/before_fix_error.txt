@@ -1,0 +1,4 @@
+(Worker_TP0 pid=N) ERROR 12-13 23:00:15 [multiproc_executor.py:1235] RuntimeError: The size of tensor a (256) must match the size of tensor b (128) at non-singleton dimension 0
+(Worker_TP0 pid=N) ERROR 12-13 23:00:15 [ubatch_utils.py:556] Microbatch 0 failed
+(Worker_TP0 pid=N) ERROR 12-13 23:00:15 [ubatch_utils.py:556] RuntimeError: The size of tensor a (256) must match the size of tensor b (128) at non-singleton dimension 0
+(Worker_TP1 pid=N) ERROR 12-13 23:00:15 [multiproc_executor.py:1235] RuntimeError: The size of tensor a (256) must match the size of tensor b (128) at non-singleton dimension 0

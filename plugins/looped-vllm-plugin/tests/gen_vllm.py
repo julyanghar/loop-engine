@@ -54,6 +54,8 @@ if __name__ == "__main__":
     priorities = llm_kwargs.pop("priorities", None)
     # "sampling": more SamplingParams fields for every request (penalties, structured outputs).
     sampling = llm_kwargs.pop("sampling", {})
+    # A request may end before max_tokens (the trace then holds at least as many depths as tokens returned).
+    stops_early = "stop_token_ids" in sampling or "stop" in sampling or not sampling.get("ignore_eos", True)
     if "structured_outputs" in sampling:
         from vllm.sampling_params import StructuredOutputsParams
 
@@ -152,8 +154,8 @@ if __name__ == "__main__":
                 r["resumed_at"] = resumed[r["request_id"]]
                 r["exit_depths_logged"] = len(depths.get(r["request_id"], []))
             else:
-                # With speculation the last step may commit tokens past max_tokens; they are not returned.
-                assert len(depths[r["request_id"]]) >= n if speculative else len(depths[r["request_id"]]) == n
+                # With speculation the last step may commit tokens past max_tokens (or past a stop token); they are not returned.
+                assert len(depths[r["request_id"]]) >= n if speculative or stops_early else len(depths[r["request_id"]]) == n
             r["exit_depths"] = depths.get(r["request_id"], [])[:n]
             if speculative:
                 # tokens committed by each step, in order: 1 for the step that ends the prompt,

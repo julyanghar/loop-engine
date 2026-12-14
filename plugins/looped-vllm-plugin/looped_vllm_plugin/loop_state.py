@@ -68,7 +68,8 @@ consecutive tokens of a request are in flight at different loops; see
 
 Refill (speculator_options {"mode": "refill"}): per-loop execution in which a
 request whose token has exited starts its next token at once instead of waiting
-for the other requests of the step; see `run_refill_step`.
+for the other requests of the step; see `run_refill_step`. Needs the folded or
+the shared KV layout.
 
 Chain mode (speculator_options {"mode": "chain"}): CopyLoop's grouped lookup
 chains, a pipeline whose units are a token plus tokens copied from the context;
@@ -78,13 +79,18 @@ Wavefront chunked prefill (hf_overrides {"loop_wavefront": true}): a prompt
 chunk does one loop per engine step instead of all of them, so that one call
 holds the newest chunk at loop 0, the one before it at loop 1, and so on; the
 decode rows of such a step run on the per-loop graphs. See
-`run_wavefront_step`.
+`run_wavefront_step`. Of the speculation modes it runs with refill only.
 
 Per-loop CUDA graphs (hf_overrides {"loop_graphs": true}, on top of
 loop_compact): a step in which every request has exactly one token (a decode
 step) runs each loop as one CUDA graph instead of launching its kernels one by
 one. See `run_graph_step`. Steps with prompt chunks keep the path above
 (except with wavefront chunked prefill).
+
+Dual batch overlap (vLLM's enable_dbo, on TP): vLLM runs a step as two
+microbatches, each a call of the model on its half of the tokens. Loop control
+works with it (the models take their own rows of `loop_ctl`); per-loop
+execution does not, and the engine refuses to start with both.
 """
 import json
 import os
@@ -98,6 +104,7 @@ from vllm.distributed.parallel_state import graph_capture
 from vllm.forward_context import create_forward_context, override_forward_context
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata, build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
@@ -106,6 +113,16 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 # Numbers of rows a per-loop CUDA graph is captured for. A loop with n rows runs
 # on the smallest graph that holds them; the extra rows are padding.
 LOOP_GRAPH_SIZES = (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512)
+
+
+def graph_sizes_for(most):
+    """The sizes to capture when a step has at most `most` rows: every size
+    below `most` and the first one that holds `most` rows (so that a full step
+    runs on a graph too; steps beyond the largest size run eagerly)."""
+    sizes = [s for s in LOOP_GRAPH_SIZES if s < most]
+    if len(sizes) < len(LOOP_GRAPH_SIZES):
+        sizes.append(LOOP_GRAPH_SIZES[len(sizes)])
+    return sizes
 
 
 class LoopedModelState(DefaultModelState):
@@ -149,6 +166,17 @@ class LoopedModelState(DefaultModelState):
         self.compact = bool(getattr(model, "loop_compact", False))
         if self.compact and not self.model_config.enforce_eager:
             raise ValueError("loop_compact needs enforce_eager=True for now")
+        # vLLM's dual batch overlap (enable_dbo, or ubatch_size > 1) runs a step
+        # as microbatches: one call of the model per microbatch, each in a
+        # thread of its own, on its share of the step's tokens. The models take
+        # their rows of loop_ctl themselves then (see their forward). Per-loop
+        # execution runs the whole step in one call and does not fit that scheme.
+        self.ubatching = bool(vllm_config.parallel_config.use_ubatching)
+        if self.compact and self.ubatching:
+            raise ValueError("loop_compact cannot be combined with enable_dbo or ubatch_size > 1")
+        # Exit depth of every token of the step, for the trace under
+        # microbatching: each microbatch writes its own rows.
+        self.step_depth = torch.zeros(self.max_num_tokens, dtype=torch.float32, device=device)
         model.loop_state = self
         self.attn_args = None  # what prepare_attn was called with in this step
         # Folded KV layout: number of loops folded into each KV block, else 0.
@@ -162,16 +190,22 @@ class LoopedModelState(DefaultModelState):
         self.graph_key = list(getattr(attention, "kv_module_of_loop", range(self.total_loops)))
         # Per-loop CUDA graphs, captured inside the first decode step.
         self.use_graphs = self.compact and bool(getattr(model, "loop_graphs", False))
-        self.graph_sizes = [s for s in LOOP_GRAPH_SIZES if s <= self.max_num_reqs]
+        self.graph_sizes = graph_sizes_for(self.max_num_reqs)
         self.loop_graphs = None  # (loop, rows) -> CUDA graph of that loop on that many rows
+        # FlashInfer's metadata builders, which plan every attention call on the
+        # host (found when the graphs are captured, see prepare_host_planners),
+        # and whether a graph needs a new plan before every loop.
+        self.host_planners = []
+        self.replan_every_loop = False
         self.final_graphs = {}  # loop -> CUDA graph writing exit K/V into the later loops' KV
         self.step_ctl_np = None  # this step's loop_ctl rows, on the host
         self.step_count = 0  # sampling steps so far, for the trace
 
         # Wavefront chunked prefill: per request slot, the prompt chunks that have
         # not done all loops yet, oldest first. A chunk is a dict: "position"
-        # (of its tokens, on the GPU), "length", "done" (loops done) and "state"
-        # (the model's row state of its tokens).
+        # (of its tokens, on the GPU), "length", "end" (the position after its
+        # last token, on the host), "done" (loops done) and "state" (the model's
+        # row state of its tokens).
         self.wavefront = bool(getattr(model, "loop_wavefront", False))
         self.wave = {}
         # Prefix caching reuses KV blocks by token content alone; see the "loops" check in add_request.
@@ -179,8 +213,12 @@ class LoopedModelState(DefaultModelState):
         if self.wavefront:
             if not (self.use_graphs and self.fold):
                 raise ValueError("loop_wavefront needs loop_compact, loop_graphs and the folded KV layout")
-            if vllm_config.speculative_config is not None:
-                raise ValueError("loop_wavefront cannot be combined with speculative decoding yet")
+            options = getattr(vllm_config.speculative_config, "speculator_options", None) or {}
+            if vllm_config.speculative_config is not None and options.get("mode") != "refill":
+                # Refill is the one speculation mode it runs with: a step with a
+                # prompt chunk runs the first row of every decode request on the
+                # graphs, as it does without refill (see run_wavefront_step).
+                raise ValueError("loop_wavefront can be combined with refill only, not with the other speculation modes")
             if vllm_config.cache_config.enable_prefix_caching:
                 # vLLM lets other requests reuse a prompt block once it counts as
                 # computed, which here is before its later loops have run.
@@ -196,8 +234,7 @@ class LoopedModelState(DefaultModelState):
                 raise ValueError("self-speculation needs loop_compact and loop_graphs")
             self.spec_drafts = spec.num_speculative_tokens
             # A step then has up to 1 + K rows per request.
-            most = self.max_num_reqs * (self.spec_drafts + 1)
-            self.graph_sizes = [s for s in LOOP_GRAPH_SIZES if s <= most]
+            self.graph_sizes = graph_sizes_for(self.max_num_reqs * (self.spec_drafts + 1))
             self.spec_loops = int((spec.speculator_options or {}).get("draft_loops", 2))
             if not 1 <= self.spec_loops < self.total_loops:
                 raise ValueError(f"draft_loops must be in [1, {self.total_loops})")
@@ -227,9 +264,13 @@ class LoopedModelState(DefaultModelState):
         # Refill mode: per request slot, the token that was still looping when
         # the last step ended: loops done (host; -1: none), id, position, state.
         self.spec_refill = bool(self.spec_drafts) and (spec.speculator_options or {}).get("mode") == "refill"
+        # With one KV per loop, rows at different loops in one call need the
+        # folded layout. With the shared layout there is one KV for all loops,
+        # which serves such a call as it is.
+        self.refill_shared = self.spec_refill and getattr(model, "loop_kv_layout", "") == "shared"
         if self.spec_refill:
-            if not self.fold:
-                raise ValueError("refill needs the folded KV layout")
+            if not (self.fold or self.refill_shared):
+                raise ValueError("refill needs the folded or the shared KV layout")
             n = self.max_num_reqs
             self.refill_done = np.full(n, -1, dtype=np.int64)
             self.refill_token = torch.full((n,), -1, dtype=torch.int64, device=device)
@@ -316,8 +357,13 @@ class LoopedModelState(DefaultModelState):
         elif self.spec_refill:
             self.refill_done[req_index] = -1
             # The next token is started from the most likely token; a request
-            # that samples would mostly start the wrong one.
-            self.req_greedy[req_index] = params is not None and params.temperature == 0
+            # that samples would mostly start the wrong one. Nor does a request
+            # with a structured output start one: vLLM masks the logits of each
+            # of its rows with the grammar state its scheduler worked out before
+            # the step, which cannot cover a token started inside the step.
+            self.req_greedy[req_index] = (
+                params is not None and params.temperature == 0 and params.structured_outputs is None
+            )
         elif self.spec_drafts:
             # Pipeline mode: every token in flight may exit early (WaveFront's
             # adaptive depth). Block mode verifies at full depth only.
@@ -540,7 +586,8 @@ class LoopedModelState(DefaultModelState):
         at most as many tokens as the largest graph has rows, in which every
         request has one token. With the folded KV layout decode requests may
         have several tokens (speculative decoding): every token is then a row
-        of its own."""
+        of its own. Refill with the shared layout has such steps too (vLLM
+        schedules the rows; run_refill_step uses one row per request)."""
         if not self.use_graphs or self.step_req_id is None or self.attn_args is None:
             return False  # step_req_id is None in dummy runs (profiling, warmup without requests)
         input_batch = self.attn_args[0]
@@ -548,9 +595,13 @@ class LoopedModelState(DefaultModelState):
             return False
         if (self.spec_pipeline or self.spec_chain) and input_batch.num_reqs * (self.spec_drafts + 1) > self.graph_sizes[-1]:
             return False  # the tokens in flight would not fit the buffers
+        if self.spec_chain and any(int(slot) not in self.chain for slot in input_batch.idx_mapping_np[: input_batch.num_reqs]):
+            # A warmup step of vLLM: its made-up requests never went through
+            # add_request, and chain mode keeps a record per request.
+            return False
         if input_batch.num_reqs == num_tokens:
             return True
-        return bool(self.fold) and not input_batch.is_prefilling_np[: input_batch.num_reqs].any()
+        return (bool(self.fold) or self.refill_shared) and not input_batch.is_prefilling_np[: input_batch.num_reqs].any()
 
     def graph_attn(self, num_rows, padded, seq_bound, for_capture=False):
         """Attention metadata over the static buffers: `num_rows` one-token
@@ -564,24 +615,67 @@ class LoopedModelState(DefaultModelState):
         bound = torch.zeros(padded, dtype=torch.int32)
         bound[:num_rows] = seq_bound
         slots = self.g_slots[:, :padded]
-        metadata = build_attn_metadata(
-            attn_groups=attn_groups,
-            num_reqs=padded,
-            num_tokens=padded,
-            query_start_loc_gpu=self.g_query_start[: padded + 1],
-            query_start_loc_cpu=query_start_cpu,
-            max_query_len=1,
-            seq_lens=self.g_seq_lens[:padded],
-            max_seq_len=self.max_model_len if for_capture else int(bound.max()),
-            block_tables=(self.g_block_table[:padded],),
-            slot_mappings=slots,
-            kv_cache_config=kv_cache_config,
-            seq_lens_cpu_upper_bound=bound,
-            positions=self.g_positions[:padded],
-            is_prefilling=torch.zeros(padded, dtype=torch.bool),
-            for_cudagraph_capture=for_capture,
-        )
+        for builder in self.host_planners:
+            builder.enable_cuda_graph = True  # plan into the buffers the graph of this size reads
+        try:
+            metadata = build_attn_metadata(
+                attn_groups=attn_groups,
+                num_reqs=padded,
+                num_tokens=padded,
+                query_start_loc_gpu=self.g_query_start[: padded + 1],
+                query_start_loc_cpu=query_start_cpu,
+                max_query_len=1,
+                seq_lens=self.g_seq_lens[:padded],
+                max_seq_len=self.max_model_len if for_capture else int(bound.max()),
+                block_tables=(self.g_block_table[:padded],),
+                slot_mappings=slots,
+                kv_cache_config=kv_cache_config,
+                seq_lens_cpu_upper_bound=bound,
+                positions=self.g_positions[:padded],
+                is_prefilling=torch.zeros(padded, dtype=torch.bool),
+                for_cudagraph_capture=for_capture,
+            )
+        finally:
+            for builder in self.host_planners:
+                builder.enable_cuda_graph = False
         return metadata, build_slot_mappings_by_layer(slots, kv_cache_config)
+
+    def prepare_host_planners(self, rows):
+        """Get FlashInfer's metadata builders ready for graphs of up to `rows` rows.
+
+        FlashInfer plans every attention call on the host and hands its kernels
+        the plan in buffers. A CUDA graph keeps the addresses it was captured
+        with, so the buffers must be the same at every replay. vLLM's builder
+        does that for vLLM's own graphs: with `enable_cuda_graph` it keeps one
+        decode wrapper per batch size, all planning into buffers the builder
+        owns. It leaves that off with enforce_eager, which per-loop execution
+        needs, so `graph_attn` turns it on for its own builds (the eager calls
+        of the same engine keep the wrapper that takes any batch size).
+
+        The builder sizes its buffers for max_num_seqs requests. A step on the
+        graphs has one row per token, which with self-speculation is more.
+
+        With the folded KV layout the block ids of a row depend on its loop,
+        and the plan holds a copy of them: a new plan before every loop. Other
+        backends read the block table itself, which the caller has updated.
+        """
+        attn_groups = self.attn_args[3]
+        for group in (group for groups in attn_groups for group in groups):
+            if group.backend.get_name() != "FLASHINFER":
+                continue
+            for builder in group.metadata_builders:
+                if builder.flashinfer_trtllm_api_decode_kernel is not None:
+                    continue  # that decode kernel reads the block table and the lengths on the GPU
+                self.host_planners.append(builder)
+                builder._decode_wrappers_cudagraph = {}
+                builder._decode_cudagraph_max_bs = rows
+                if rows > builder.max_num_reqs:
+                    pages_per_req = builder.paged_kv_indices.shape[0] // builder.max_num_reqs
+                    buffer = dict(dtype=torch.int32, device=self.device, pin_memory=False)
+                    builder.paged_kv_indptr = CpuGpuBuffer(rows + 1, **buffer)
+                    builder.paged_kv_last_page_len = CpuGpuBuffer(rows, **buffer)
+                    builder.paged_kv_indices = torch.zeros(rows * pages_per_req, dtype=torch.int32, device=self.device)
+        self.replan_every_loop = bool(self.fold) and bool(self.host_planners)
 
     def capture_graphs(self):
         """Allocate the static buffers and capture all graphs. Called once,
@@ -591,6 +685,7 @@ class LoopedModelState(DefaultModelState):
         assert len(block_tables) == 1, "per-loop graphs assume a single KV cache group"
         device = self.device
         rows = self.graph_sizes[-1]
+        self.prepare_host_planners(rows)
         self.g_state = model.loop_graph_state(rows, device)
         self.g_positions = torch.zeros(rows, dtype=input_batch.positions.dtype, device=device)
         self.g_seq_lens = torch.zeros(rows, dtype=input_batch.seq_lens.dtype, device=device)
@@ -695,8 +790,8 @@ class LoopedModelState(DefaultModelState):
         Returns the output of every token of the step, its exit depth, and the
         number of rows computed in each call.
 
-        reqs (host array of request numbers of the step, each with one token):
-        run only the rows of these requests, for a step that also holds prompt
+        reqs (host array of request numbers of the step): run only the first
+        row of each of these requests, for a step that also holds prompt
         chunks. positions and loop_ctl are still those of the whole step; the
         returned output and depth have one row per request of reqs.
         """
@@ -719,7 +814,10 @@ class LoopedModelState(DefaultModelState):
             self.g_positions[:n] = positions
             self.g_seq_lens[:n] = positions + 1  # one token per request: the sequence ends at it
             self.g_base_table[:n] = block_tables[0][:num_reqs][reqs_cpu.to(self.device)]
-            seq_bound = input_batch.seq_lens_cpu_upper_bound[:num_reqs][reqs_cpu].to(torch.int32)
+            # The exact length on the host: the request's first row is at the
+            # position of its computed tokens. (vLLM's upper bound also counts
+            # the rows it added for proposals, which are not computed here.)
+            seq_bound = torch.from_numpy((input_batch.num_computed_tokens_np[:num_reqs][reqs] + 1).astype(np.int32))
         elif n == num_reqs:
             fill_state(state, n)
             self.g_positions[:n] = positions
@@ -760,7 +858,7 @@ class LoopedModelState(DefaultModelState):
             if self.fold:
                 self.g_block_table[:n] = self.fold_tables((self.g_base_table[:n],), loop)[0]
                 self.g_slots[0, :n] = self.fold_slots(self.g_base_slots[0, :n], loop)
-            if rows_changed:
+            if rows_changed or self.replan_every_loop:
                 # The graph does not read this metadata object (it reads the
                 # buffers); building it lets backends that plan on the host
                 # see the rows, as vLLM does before replaying its own graphs.
@@ -829,7 +927,11 @@ class LoopedModelState(DefaultModelState):
         loops, and the state of the last prompt token is the request's output.
 
         The rows of the requests past their prompt run on the per-loop graphs
-        (`run_graph_step`), as in a step without prompt chunks.
+        (`run_graph_step`), as in a step without prompt chunks. With refill,
+        vLLM gives such a request 1 + K rows: only the first one (the token the
+        request waits for) is computed in a step with a prompt chunk, from loop
+        0; a token that was still looping when the last step ended is dropped
+        (the next refill step finds no kept token at the request's position).
 
         vLLM counts a prompt token as computed once it has been scheduled, so
         other requests must not read these blocks in between: prefix caching
@@ -864,7 +966,11 @@ class LoopedModelState(DefaultModelState):
             model.loop_graph_begin(state, slice(None), embeddings[rows])
             # A copy: `positions` is a view of a buffer vLLM refills every step.
             position = positions[rows].to(torch.int64).clone()
-            kept.append({"position": position, "length": int(tokens_per_req[r]), "done": 0, "state": state})
+            # vLLM's host-side bound on the length of a request that is still in
+            # its prompt is exact (it has no rows for proposals): it is where this
+            # chunk ends.
+            end = int(bound[r])
+            kept.append({"position": position, "length": int(tokens_per_req[r]), "end": end, "done": 0, "state": state})
             chunks.extend((r, chunk) for chunk in kept)
 
         calls = []
@@ -875,7 +981,7 @@ class LoopedModelState(DefaultModelState):
             if not running:
                 break
             calls.append(sum(c["length"] for _, c in running))
-            self.wavefront_call(running, table, block_size, bound)
+            self.wavefront_call(running, table, block_size)
             first_call = False
 
         for r in np.flatnonzero(prefilling):
@@ -891,8 +997,8 @@ class LoopedModelState(DefaultModelState):
         decode_reqs = np.flatnonzero(~prefilling)
         if len(decode_reqs) == 0:
             return output, depth, calls, 0
-        assert (tokens_per_req[decode_reqs] == 1).all()
-        rows = torch.from_numpy(starts[decode_reqs].astype(np.int64)).to(device)
+        assert self.spec_refill or (tokens_per_req[decode_reqs] == 1).all()
+        rows = torch.from_numpy(starts[decode_reqs].astype(np.int64)).to(device)  # the first row of each
         decode_output, decode_depth, graph_calls = self.run_graph_step(
             positions,
             loop_ctl,
@@ -904,7 +1010,7 @@ class LoopedModelState(DefaultModelState):
         depth[rows] = decode_depth
         return output, depth, calls + graph_calls, len(graph_calls)
 
-    def wavefront_call(self, running, table, block_size, bound):
+    def wavefront_call(self, running, table, block_size):
         """One loop for every token of the given prompt chunks: a list of
         (request, chunk). One eager pass over all their rows, with one
         attention sequence per chunk (its tokens are the queries, everything up
@@ -928,7 +1034,9 @@ class LoopedModelState(DefaultModelState):
         block = table[row_req].gather(1, torch.div(positions, block_size, rounding_mode="floor").unsqueeze(1)).squeeze(1)
         slots = self.fold_slots((block * block_size + positions % block_size).unsqueeze(0), row_loop)
         last = torch.from_numpy(query_start[1:].astype(np.int64) - 1).to(device)
-        seq_bound = torch.tensor([int(bound[r]) for r, _ in running], dtype=torch.int32)
+        # Each chunk's own end, not its request's: backends that plan on the host
+        # (FlashInfer) take the host-side lengths as the lengths.
+        seq_bound = torch.tensor([chunk["end"] for _, chunk in running], dtype=torch.int32)
         metadata = build_attn_metadata(
             attn_groups=attn_groups,
             num_reqs=len(running),
@@ -1030,7 +1138,7 @@ class LoopedModelState(DefaultModelState):
                 if self.fold:
                     self.g_block_table[:n] = self.fold_tables((self.g_base_table[:n],), loop)[0]
                     self.g_slots[0, :n] = self.fold_slots(self.g_base_slots[0, :n], loop)
-                if loop == 0:
+                if loop == 0 or self.replan_every_loop:
                     self.graph_attn(n, padded, seq_bound)
                 self.loop_graphs[self.graph_key[loop] if self.graph_per_loop else 0, padded].replay()
             for name, buffer in self.g_state.items():
@@ -1070,7 +1178,9 @@ class LoopedModelState(DefaultModelState):
         where vLLM's sampler looks for proposals: it accepts a row only if its
         own sample for the previous row is that token, so the output stays
         what vLLM would have produced without refill. A request therefore completes at most 1 + K tokens per
-        step, and only greedy requests start tokens early.
+        step, and only greedy requests start tokens early. Requests with a
+        structured output do not either: vLLM masks each row's logits with a
+        grammar state its scheduler computed before the step (see add_request).
 
         Returns the output and exit depth of every row of the step (zeros for
         rows without a completed token) and the rows of every call.
@@ -1133,7 +1243,7 @@ class LoopedModelState(DefaultModelState):
             loop = int(done[0]) if (done == done[0]).all() else torch.from_numpy(done).to(device)
             self.g_block_table[:n] = self.fold_tables((self.g_base_table[:n],), loop)[0]
             self.g_slots[0, :n] = self.fold_slots(self.g_base_slots[0, :n], loop)
-            if rows_changed:
+            if rows_changed or self.replan_every_loop:
                 self.graph_attn(n, padded, torch.from_numpy((position_np[row_req] + 1).astype(np.int32)))
                 rows_changed = False
             self.loop_graphs[0, padded].replay()
@@ -1400,7 +1510,7 @@ class LoopedModelState(DefaultModelState):
                 loop = int(done[0]) if (done == done[0]).all() else torch.from_numpy(done).to(device)
                 self.g_block_table[:n] = self.fold_tables((self.g_base_table[:n],), loop)[0]
                 self.g_slots[0, :n] = self.fold_slots(self.g_base_slots[0, :n], loop)
-                if rows_changed:
+                if rows_changed or self.replan_every_loop:
                     bound = torch.from_numpy((position_np[row_req] + row_index + 1).astype(np.int32))
                     self.graph_attn(n, padded, bound)
                     rows_changed = False
