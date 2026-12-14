@@ -1,0 +1,189 @@
+{
+ "dtype": "bfloat16",
+ "layout_env": "LBHNC",
+ "chunks": [
+  [
+   0,
+   2048
+  ],
+  [
+   2048,
+   4096
+  ],
+  [
+   4096,
+   5000
+  ]
+ ],
+ "kv_cache_memory_bytes": 17179869184,
+ "engine": {
+  "attn_backend": "FLASH_ATTN",
+  "resolved_layout": "LBHNC",
+  "num_blocks": 341,
+  "block_size": 64,
+  "kv_groups": 1,
+  "kv_layers": 96,
+  "kv_view_shape": [
+   341,
+   16,
+   64,
+   256
+  ],
+  "kv_view_stride": [
+   262144,
+   16384,
+   256,
+   1
+  ],
+  "needs_kv_cache_zeroing": false,
+  "extensible_kv": false,
+  "enforce_eager": false,
+  "model_dtype": "torch.bfloat16"
+ },
+ "generate_first_token": {
+  "token": 47861,
+  "logprob": -2.4215667247772217
+ },
+ "pp2_file_first_token": 47861,
+ "blocks": {
+  "per_group": 79,
+  "free_before": 340,
+  "free_after": 103,
+  "first_ids": {
+   "F": [
+    79,
+    78,
+    77
+   ],
+   "A": [
+    80,
+    81,
+    82
+   ],
+   "B": [
+    159,
+    160,
+    161
+   ]
+  },
+  "free_at_end": 340
+ },
+ "part1": {
+  "M_vs_R_hidden_bitwise": [
+   true,
+   true,
+   true
+  ],
+  "M_vs_R_logits_bitwise": true,
+  "M_vs_R_hidden_max_abs_diff": [
+   0.0,
+   0.0,
+   0.0
+  ],
+  "R_first_token": 47861,
+  "R_first_token_logprob": -2.470982551574707,
+  "R_token_equals_generate": true,
+  "R_token_equals_pp2_file": true,
+  "R_logprob_minus_generate": -0.04941582679748535,
+  "negative_1_zeroed_abs_sum": 149520952.5,
+  "negative_1_logits_max_abs_diff": 6.234375,
+  "negative_1_flips": true,
+  "negative_2_as_planned_logits_max_abs_diff": 0.0,
+  "negative_2_as_planned_flips": false,
+  "negative_2b_logits_max_abs_diff": 0.15673828125,
+  "negative_2b_flips": true,
+  "no_interference_before_vs_mid": true,
+  "no_interference_before_vs_after": true,
+  "short_prompts": 8,
+  "pass": true
+ },
+ "timing": {
+  "relay_half_ms_median": 118.33285912871361,
+  "relay_half_ms_min_max": [
+   115.21653831005096,
+   124.14058670401573
+  ],
+  "generate_2048_ms_median": 207.24565535783768,
+  "generate_2048_ms_min_max": [
+   204.81053367257118,
+   212.45469525456429
+  ],
+  "ratio_relay_half_over_half_generate": 1.141957441031957
+ },
+ "part2": {
+  "pairs": [
+   {
+    "layer": 0,
+    "loop": 0,
+    "half_view_contiguous": false,
+    "out_max_abs_diff": 0.0,
+    "out_bitwise": true,
+    "out_abs_max": 1.4375,
+    "written_heads_0_7_equal_main": true,
+    "heads_8_15_untouched": true,
+    "neg_other_half_max_abs_diff": 1.6875,
+    "neg_other_half_flips": true,
+    "neg_other_half_wrote_heads_8_15": true,
+    "neg_other_layer_max_abs_diff": 5.8277587890625,
+    "neg_other_layer_flips": true
+   },
+   {
+    "layer": 3,
+    "loop": 1,
+    "half_view_contiguous": false,
+    "out_max_abs_diff": 0.0,
+    "out_bitwise": true,
+    "out_abs_max": 1.96875,
+    "written_heads_0_7_equal_main": true,
+    "heads_8_15_untouched": true,
+    "neg_other_half_max_abs_diff": 2.12255859375,
+    "neg_other_half_flips": true,
+    "neg_other_half_wrote_heads_8_15": true,
+    "neg_other_layer_max_abs_diff": 2.345703125,
+    "neg_other_layer_flips": true
+   },
+   {
+    "layer": 11,
+    "loop": 2,
+    "half_view_contiguous": false,
+    "out_max_abs_diff": 0.0,
+    "out_bitwise": true,
+    "out_abs_max": 1.8984375,
+    "written_heads_0_7_equal_main": true,
+    "heads_8_15_untouched": true,
+    "neg_other_half_max_abs_diff": 1.942626953125,
+    "neg_other_half_flips": true,
+    "neg_other_half_wrote_heads_8_15": true,
+    "neg_other_layer_max_abs_diff": 1.9207763671875,
+    "neg_other_layer_flips": true
+   },
+   {
+    "layer": 23,
+    "loop": 3,
+    "half_view_contiguous": false,
+    "out_max_abs_diff": 0.0,
+    "out_bitwise": true,
+    "out_abs_max": 1.6171875,
+    "written_heads_0_7_equal_main": true,
+    "heads_8_15_untouched": true,
+    "neg_other_half_max_abs_diff": 1.6663818359375,
+    "neg_other_half_flips": true,
+    "neg_other_half_wrote_heads_8_15": true,
+    "neg_other_layer_max_abs_diff": 2.962890625,
+    "neg_other_layer_flips": true
+   }
+  ],
+  "build_memory_bytes": 8192,
+  "spec16": {
+   "num_kv_heads": 16,
+   "page_bytes": 524288
+  },
+  "spec8": {
+   "num_kv_heads": 8,
+   "page_bytes": 262144
+  },
+  "pass": true
+ },
+ "no_interference_after_part2": true,
+ "path_M_last_chunk_repeatable": true
+}

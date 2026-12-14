@@ -1,0 +1,55 @@
+{
+ "tag": "ext",
+ "kind": "ext",
+ "layout_env": "",
+ "A": {
+  "num_blocks": 880,
+  "extensible_kv": true,
+  "layout": "LBNHC",
+  "view_shape": [
+   880,
+   16,
+   64,
+   256
+  ],
+  "view_stride": [
+   262144,
+   256,
+   4096,
+   1
+  ],
+  "dtype": "torch.bfloat16",
+  "storage_bytes": 461373440,
+  "device": "cuda:0",
+  "kv_layers": 96
+ },
+ "B": {
+  "num_blocks": 880,
+  "extensible_kv": true,
+  "layout": "LBNHC",
+  "view_shape": [
+   880,
+   16,
+   64,
+   256
+  ],
+  "view_stride": [
+   262144,
+   256,
+   4096,
+   1
+  ],
+  "dtype": "torch.bfloat16",
+  "storage_bytes": 461373440,
+  "device": "cuda:1",
+  "kv_layers": 96
+ },
+ "share": {
+  "export_ok": false,
+  "export_error": "RuntimeError('invalid device pointer: 0x402000000')",
+  "export_trace": "Traceback (most recent call last):\n  File \"<dynamic-code>\", line 70, in rpc_export_kv\n  File \"/home/yilin/anaconda3/envs/vllm-0.35/lib/python3.12/site-packages/torch/multiprocessing/reductions.py\", line 351, in reduce_tensor\n    ) = storage._share_cuda_()\n        ^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/yilin/anaconda3/envs/vllm-0.35/lib/python3.12/site-packages/torch/storage.py\", line 1462, in _share_cuda_\n    return self._untyped_storage._share_cuda_(*args, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nRuntimeError: invalid device pointer: 0x402000000\n",
+  "works": false
+ },
+ "A_shutdown_seconds": 3.1546151526272297,
+ "B_shutdown_seconds": 2.806439932435751
+}

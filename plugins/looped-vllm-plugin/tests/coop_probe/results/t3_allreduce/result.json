@@ -1,0 +1,714 @@
+{
+ "A": [
+  {
+   "info": {
+    "rank": 0,
+    "mode": "A",
+    "cycles_per_ms": 2499769.109207043,
+    "gpu": "NVIDIA RTX 6000 Ada Generation",
+    "stock_ca_disabled": false,
+    "stock_ca_fully_connected": false,
+    "nccl_disabled": false
+   },
+   "results": [
+    {
+     "label": "A_stock_custom_allreduce",
+     "n": 1,
+     "rank": 0,
+     "replay_ms_median": 0.7321599721908569,
+     "replay_ms_min": 0.7301120162010193,
+     "replay_ms_max": 0.7342079877853394,
+     "us_per_allreduce": 3.8133331884940467,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_custom_allreduce",
+     "n": 8,
+     "rank": 0,
+     "replay_ms_median": 0.9431040287017822,
+     "replay_ms_min": 0.942080020904541,
+     "replay_ms_max": 0.9451519846916199,
+     "us_per_allreduce": 4.912000149488449,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_custom_allreduce",
+     "n": 32,
+     "rank": 0,
+     "replay_ms_median": 1.7653759717941284,
+     "replay_ms_min": 1.7643519639968872,
+     "replay_ms_max": 1.7868800163269043,
+     "us_per_allreduce": 9.194666519761086,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_custom_allreduce",
+     "n": 128,
+     "rank": 0,
+     "replay_ms_median": 5.1814398765563965,
+     "replay_ms_min": 5.180416107177734,
+     "replay_ms_max": 5.182464122772217,
+     "us_per_allreduce": 26.98666602373123,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_custom_allreduce+peer_late_5ms",
+     "n": 1,
+     "rank": 0,
+     "replay_ms_median": 5.196800231933594,
+     "replay_ms_min": 5.195775985717773,
+     "replay_ms_max": 5.198847770690918,
+     "us_per_allreduce": 27.066667874654133,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_custom_allreduce+peer_late_15ms",
+     "n": 1,
+     "rank": 0,
+     "replay_ms_median": 14.205951690673828,
+     "replay_ms_min": 14.202879905700684,
+     "replay_ms_max": 14.210047721862793,
+     "us_per_allreduce": 73.98933172225952,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_custom_allreduce+negative_control",
+     "n": 1,
+     "rank": 0,
+     "replay_ms_median": 0.6891520023345947,
+     "replay_ms_min": 0.6881279945373535,
+     "replay_ms_max": 0.6912000179290771,
+     "us_per_allreduce": 3.589333345492681,
+     "equal_to_sum": false,
+     "max_abs_diff": 4.859375,
+     "flips": true
+    },
+    {
+     "label": "A_stock_pynccl",
+     "n": 1,
+     "rank": 0,
+     "replay_ms_median": 1.5534080266952515,
+     "replay_ms_min": 1.5421439409255981,
+     "replay_ms_max": 1.6220159530639648,
+     "us_per_allreduce": 8.090666805704435,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_pynccl",
+     "n": 8,
+     "rank": 0,
+     "replay_ms_median": 2.298880100250244,
+     "replay_ms_min": 2.2958080768585205,
+     "replay_ms_max": 2.4791040420532227,
+     "us_per_allreduce": 11.973333855470022,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_pynccl",
+     "n": 32,
+     "rank": 0,
+     "replay_ms_median": 5.257215976715088,
+     "replay_ms_min": 5.251071929931641,
+     "replay_ms_max": 5.4917120933532715,
+     "us_per_allreduce": 27.38133321205775,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_pynccl",
+     "n": 128,
+     "rank": 0,
+     "replay_ms_median": 11.206143856048584,
+     "replay_ms_min": 11.125760078430176,
+     "replay_ms_max": 11.280384063720703,
+     "us_per_allreduce": 58.36533258358637,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_pynccl+peer_late_5ms",
+     "n": 1,
+     "rank": 0,
+     "replay_ms_median": 6.053887844085693,
+     "replay_ms_min": 6.037504196166992,
+     "replay_ms_max": 6.158336162567139,
+     "us_per_allreduce": 31.530665854612987,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_pynccl+peer_late_15ms",
+     "n": 1,
+     "rank": 0,
+     "replay_ms_median": 15.06713581085205,
+     "replay_ms_min": 15.051775932312012,
+     "replay_ms_max": 15.105024337768555,
+     "us_per_allreduce": 78.4746656815211,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_pynccl+negative_control",
+     "n": 1,
+     "rank": 0,
+     "replay_ms_median": 1.5493119955062866,
+     "replay_ms_min": 1.5308799743652344,
+     "replay_ms_max": 1.6117759943008423,
+     "us_per_allreduce": 8.069333309928576,
+     "equal_to_sum": false,
+     "max_abs_diff": 4.859375,
+     "flips": true
+    }
+   ]
+  },
+  {
+   "info": {
+    "rank": 1,
+    "mode": "A",
+    "cycles_per_ms": 2499797.0440358752,
+    "gpu": "NVIDIA RTX 6000 Ada Generation",
+    "stock_ca_disabled": false,
+    "stock_ca_fully_connected": false,
+    "nccl_disabled": false
+   },
+   "results": [
+    {
+     "label": "A_stock_custom_allreduce",
+     "n": 1,
+     "rank": 1,
+     "replay_ms_median": 0.7321599721908569,
+     "replay_ms_min": 0.7301120162010193,
+     "replay_ms_max": 0.7342079877853394,
+     "us_per_allreduce": 3.8133331884940467,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_custom_allreduce",
+     "n": 8,
+     "rank": 1,
+     "replay_ms_median": 0.9431040287017822,
+     "replay_ms_min": 0.9410560131072998,
+     "replay_ms_max": 0.9451519846916199,
+     "us_per_allreduce": 4.912000149488449,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_custom_allreduce",
+     "n": 32,
+     "rank": 1,
+     "replay_ms_median": 1.7653759717941284,
+     "replay_ms_min": 1.7643519639968872,
+     "replay_ms_max": 1.7868800163269043,
+     "us_per_allreduce": 9.194666519761086,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_custom_allreduce",
+     "n": 128,
+     "rank": 1,
+     "replay_ms_median": 5.1814398765563965,
+     "replay_ms_min": 5.180416107177734,
+     "replay_ms_max": 5.182464122772217,
+     "us_per_allreduce": 26.98666602373123,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_custom_allreduce+peer_late_5ms",
+     "n": 1,
+     "rank": 1,
+     "replay_ms_median": 0.6901760101318359,
+     "replay_ms_min": 0.6891520023345947,
+     "replay_ms_max": 0.6922240257263184,
+     "us_per_allreduce": 3.5946667194366455,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_custom_allreduce+peer_late_15ms",
+     "n": 1,
+     "rank": 1,
+     "replay_ms_median": 0.6871039867401123,
+     "replay_ms_min": 0.6860799789428711,
+     "replay_ms_max": 0.6901760101318359,
+     "us_per_allreduce": 3.5786665976047516,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_custom_allreduce+negative_control",
+     "n": 1,
+     "rank": 1,
+     "replay_ms_median": 0.6891520023345947,
+     "replay_ms_min": 0.6881279945373535,
+     "replay_ms_max": 0.6912000179290771,
+     "us_per_allreduce": 3.589333345492681,
+     "equal_to_sum": false,
+     "max_abs_diff": 4.859375,
+     "flips": true
+    },
+    {
+     "label": "A_stock_pynccl",
+     "n": 1,
+     "rank": 1,
+     "replay_ms_median": 1.5523840188980103,
+     "replay_ms_min": 1.5431679487228394,
+     "replay_ms_max": 1.6209919452667236,
+     "us_per_allreduce": 8.08533343176047,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_pynccl",
+     "n": 8,
+     "rank": 1,
+     "replay_ms_median": 2.298880100250244,
+     "replay_ms_min": 2.2958080768585205,
+     "replay_ms_max": 2.4780800342559814,
+     "us_per_allreduce": 11.973333855470022,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_pynccl",
+     "n": 32,
+     "rank": 1,
+     "replay_ms_median": 5.257215976715088,
+     "replay_ms_min": 5.251071929931641,
+     "replay_ms_max": 5.492735862731934,
+     "us_per_allreduce": 27.38133321205775,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_pynccl",
+     "n": 128,
+     "rank": 1,
+     "replay_ms_median": 11.207168102264404,
+     "replay_ms_min": 11.123711585998535,
+     "replay_ms_max": 11.281408309936523,
+     "us_per_allreduce": 58.37066719929377,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_pynccl+peer_late_5ms",
+     "n": 1,
+     "rank": 1,
+     "replay_ms_median": 1.5477759838104248,
+     "replay_ms_min": 1.5308799743652344,
+     "replay_ms_max": 1.652735948562622,
+     "us_per_allreduce": 8.061333249012629,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_pynccl+peer_late_15ms",
+     "n": 1,
+     "rank": 1,
+     "replay_ms_median": 1.5493119955062866,
+     "replay_ms_min": 1.5329279899597168,
+     "replay_ms_max": 1.5892479419708252,
+     "us_per_allreduce": 8.069333309928576,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "A_stock_pynccl+negative_control",
+     "n": 1,
+     "rank": 1,
+     "replay_ms_median": 1.5493119955062866,
+     "replay_ms_min": 1.5308799743652344,
+     "replay_ms_max": 1.6097279787063599,
+     "us_per_allreduce": 8.069333309928576,
+     "equal_to_sum": false,
+     "max_abs_diff": 4.859375,
+     "flips": true
+    }
+   ]
+  }
+ ],
+ "B": [
+  {
+   "info": {
+    "rank": 1,
+    "mode": "B",
+    "cycles_per_ms": 2499991.4411748406,
+    "gpu": "NVIDIA RTX 6000 Ada Generation",
+    "B1": {
+     "raised": true,
+     "type": "ValueError",
+     "message": "Default process group has not been initialized, please make sure to call init_process_group.",
+     "where": ".py\", line 163, in rank_main\n    tp_group = make_group(\"tp\")\n               ^^^^^^^^^^^^^^^^\n  File \"/home/yilin/loop-engine/plugins/looped-vllm-plugin/tests/coop_probe/t3_allreduce.py\", line 155, in make_group\n    return StatelessGroupCoordinator(\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/yilin/anaconda3/envs/vllm-0.35/lib/python3.12/site-packages/vllm/distributed/stateless_coordinator.py\", line 163, in __init__\n    self.device_communicator = CudaCommunicator(\n                               ^^^^^^^^^^^^^^^^^\n  File \"/home/yilin/anaconda3/envs/vllm-0.35/lib/python3.12/site-packages/vllm/distributed/device_communicators/cuda_communicator.py\", line 135, in __init__\n    self.fi_ar_comm = FlashInferAllReduce(\n                      ^^^^^^^^^^^^^^^^^^^^\n  File \"/home/yilin/anaconda3/envs/vllm-0.35/lib/python3.12/site-packages/vllm/distributed/device_communicators/flashinfer_all_reduce.py\", line 458, in __init__\n    self.rank = dist.get_rank(self.group)\n                ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/yilin/anaconda3/envs/vllm-0.35/lib/python3.12/site-packages/torch/distributed/distributed_c10d.py\", line 3206, in get_rank\n    default_pg = _get_default_group()\n                 ^^^^^^^^^^^^^^^^^^^^\n  File \"/home/yilin/anaconda3/envs/vllm-0.35/lib/python3.12/site-packages/torch/distributed/distributed_c10d.py\", line 1981, in _get_default_group\n    raise ValueError(\nValueError: Default process group has not been initialized, please make sure to call init_process_group.\n"
+    },
+    "B2": {
+     "unique_name": "coop:0",
+     "ca_comm": null,
+     "pynccl_disabled": false
+    },
+    "B3": {
+     "fully_connected": false,
+     "can_device_access_peer": true,
+     "physical_ids": [
+      4,
+      7
+     ]
+    }
+   },
+   "results": [
+    {
+     "label": "B2_coop_pynccl",
+     "n": 1,
+     "rank": 1,
+     "replay_ms_median": 1.6250879764556885,
+     "replay_ms_min": 1.602560043334961,
+     "replay_ms_max": 1.73363196849823,
+     "us_per_allreduce": 8.463999877373377,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B2_coop_pynccl",
+     "n": 8,
+     "rank": 1,
+     "replay_ms_median": 2.2840319871902466,
+     "replay_ms_min": 2.2773759365081787,
+     "replay_ms_max": 2.5774080753326416,
+     "us_per_allreduce": 11.895999933282534,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B2_coop_pynccl",
+     "n": 32,
+     "rank": 1,
+     "replay_ms_median": 5.181951999664307,
+     "replay_ms_min": 5.172224044799805,
+     "replay_ms_max": 6.051839828491211,
+     "us_per_allreduce": 26.98933333158493,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B2_coop_pynccl",
+     "n": 128,
+     "rank": 1,
+     "replay_ms_median": 11.076096057891846,
+     "replay_ms_min": 11.004927635192871,
+     "replay_ms_max": 11.314175605773926,
+     "us_per_allreduce": 57.68800030152003,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B2_coop_pynccl+peer_late_5ms",
+     "n": 1,
+     "rank": 1,
+     "replay_ms_median": 1.5411200523376465,
+     "replay_ms_min": 1.516543984413147,
+     "replay_ms_max": 1.656831979751587,
+     "us_per_allreduce": 8.026666939258575,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B2_coop_pynccl+peer_late_15ms",
+     "n": 1,
+     "rank": 1,
+     "replay_ms_median": 1.5477759838104248,
+     "replay_ms_min": 1.5370240211486816,
+     "replay_ms_max": 1.656831979751587,
+     "us_per_allreduce": 8.061333249012629,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B2_coop_pynccl+negative_control",
+     "n": 1,
+     "rank": 1,
+     "replay_ms_median": 1.5447039604187012,
+     "replay_ms_min": 1.5257600545883179,
+     "replay_ms_max": 1.6547839641571045,
+     "us_per_allreduce": 8.045333127180735,
+     "equal_to_sum": false,
+     "max_abs_diff": 4.859375,
+     "flips": true
+    },
+    {
+     "label": "B3_coop_small_class",
+     "n": 1,
+     "rank": 1,
+     "replay_ms_median": 0.6901760101318359,
+     "replay_ms_min": 0.6881279945373535,
+     "replay_ms_max": 0.6922240257263184,
+     "us_per_allreduce": 3.5946667194366455,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B3_coop_small_class",
+     "n": 8,
+     "rank": 1,
+     "replay_ms_median": 0.9031680226325989,
+     "replay_ms_min": 0.9021440148353577,
+     "replay_ms_max": 0.9052159786224365,
+     "us_per_allreduce": 4.7040001178781194,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B3_coop_small_class",
+     "n": 32,
+     "rank": 1,
+     "replay_ms_median": 1.7653759717941284,
+     "replay_ms_min": 1.763327956199646,
+     "replay_ms_max": 1.7663999795913696,
+     "us_per_allreduce": 9.194666519761086,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B3_coop_small_class",
+     "n": 128,
+     "rank": 1,
+     "replay_ms_median": 5.183487892150879,
+     "replay_ms_min": 5.182464122772217,
+     "replay_ms_max": 5.184512138366699,
+     "us_per_allreduce": 26.99733277161916,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B3_coop_small_class+peer_late_5ms",
+     "n": 1,
+     "rank": 1,
+     "replay_ms_median": 0.6973440051078796,
+     "replay_ms_min": 0.6952959895133972,
+     "replay_ms_max": 0.6993920207023621,
+     "us_per_allreduce": 3.63200002660354,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B3_coop_small_class+peer_late_15ms",
+     "n": 1,
+     "rank": 1,
+     "replay_ms_median": 0.6922240257263184,
+     "replay_ms_min": 0.6901760101318359,
+     "replay_ms_max": 0.694271981716156,
+     "us_per_allreduce": 3.605333467324575,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B3_coop_small_class+negative_control",
+     "n": 1,
+     "rank": 1,
+     "replay_ms_median": 0.6963199973106384,
+     "replay_ms_min": 0.694271981716156,
+     "replay_ms_max": 0.6983680129051208,
+     "us_per_allreduce": 3.626666652659575,
+     "equal_to_sum": false,
+     "max_abs_diff": 4.859375,
+     "flips": true
+    }
+   ]
+  },
+  {
+   "info": {
+    "rank": 0,
+    "mode": "B",
+    "cycles_per_ms": 2500329.0888929353,
+    "gpu": "NVIDIA RTX 6000 Ada Generation",
+    "B1": {
+     "raised": true,
+     "type": "ValueError",
+     "message": "Default process group has not been initialized, please make sure to call init_process_group.",
+     "where": ".py\", line 163, in rank_main\n    tp_group = make_group(\"tp\")\n               ^^^^^^^^^^^^^^^^\n  File \"/home/yilin/loop-engine/plugins/looped-vllm-plugin/tests/coop_probe/t3_allreduce.py\", line 155, in make_group\n    return StatelessGroupCoordinator(\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/yilin/anaconda3/envs/vllm-0.35/lib/python3.12/site-packages/vllm/distributed/stateless_coordinator.py\", line 163, in __init__\n    self.device_communicator = CudaCommunicator(\n                               ^^^^^^^^^^^^^^^^^\n  File \"/home/yilin/anaconda3/envs/vllm-0.35/lib/python3.12/site-packages/vllm/distributed/device_communicators/cuda_communicator.py\", line 135, in __init__\n    self.fi_ar_comm = FlashInferAllReduce(\n                      ^^^^^^^^^^^^^^^^^^^^\n  File \"/home/yilin/anaconda3/envs/vllm-0.35/lib/python3.12/site-packages/vllm/distributed/device_communicators/flashinfer_all_reduce.py\", line 458, in __init__\n    self.rank = dist.get_rank(self.group)\n                ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/yilin/anaconda3/envs/vllm-0.35/lib/python3.12/site-packages/torch/distributed/distributed_c10d.py\", line 3206, in get_rank\n    default_pg = _get_default_group()\n                 ^^^^^^^^^^^^^^^^^^^^\n  File \"/home/yilin/anaconda3/envs/vllm-0.35/lib/python3.12/site-packages/torch/distributed/distributed_c10d.py\", line 1981, in _get_default_group\n    raise ValueError(\nValueError: Default process group has not been initialized, please make sure to call init_process_group.\n"
+    },
+    "B2": {
+     "unique_name": "coop:0",
+     "ca_comm": null,
+     "pynccl_disabled": false
+    },
+    "B3": {
+     "fully_connected": false,
+     "can_device_access_peer": true,
+     "physical_ids": [
+      4,
+      7
+     ]
+    }
+   },
+   "results": [
+    {
+     "label": "B2_coop_pynccl",
+     "n": 1,
+     "rank": 0,
+     "replay_ms_median": 1.6250879764556885,
+     "replay_ms_min": 1.6046080589294434,
+     "replay_ms_max": 1.7356799840927124,
+     "us_per_allreduce": 8.463999877373377,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B2_coop_pynccl",
+     "n": 8,
+     "rank": 0,
+     "replay_ms_median": 2.284543991088867,
+     "replay_ms_min": 2.2763519287109375,
+     "replay_ms_max": 2.578432083129883,
+     "us_per_allreduce": 11.898666620254517,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B2_coop_pynccl",
+     "n": 32,
+     "rank": 0,
+     "replay_ms_median": 5.181951999664307,
+     "replay_ms_min": 5.172224044799805,
+     "replay_ms_max": 6.052864074707031,
+     "us_per_allreduce": 26.98933333158493,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B2_coop_pynccl",
+     "n": 128,
+     "rank": 0,
+     "replay_ms_median": 11.077631950378418,
+     "replay_ms_min": 11.004927635192871,
+     "replay_ms_max": 11.313152313232422,
+     "us_per_allreduce": 57.69599974155426,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B2_coop_pynccl+peer_late_5ms",
+     "n": 1,
+     "rank": 0,
+     "replay_ms_median": 6.048768043518066,
+     "replay_ms_min": 6.024191856384277,
+     "replay_ms_max": 6.164480209350586,
+     "us_per_allreduce": 31.504000226656597,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B2_coop_pynccl+peer_late_15ms",
+     "n": 1,
+     "rank": 0,
+     "replay_ms_median": 15.06713581085205,
+     "replay_ms_min": 15.054847717285156,
+     "replay_ms_max": 15.17363166809082,
+     "us_per_allreduce": 78.4746656815211,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B2_coop_pynccl+negative_control",
+     "n": 1,
+     "rank": 0,
+     "replay_ms_median": 1.5447039604187012,
+     "replay_ms_min": 1.5257600545883179,
+     "replay_ms_max": 1.6558079719543457,
+     "us_per_allreduce": 8.045333127180735,
+     "equal_to_sum": false,
+     "max_abs_diff": 4.859375,
+     "flips": true
+    },
+    {
+     "label": "B3_coop_small_class",
+     "n": 1,
+     "rank": 0,
+     "replay_ms_median": 0.6901760101318359,
+     "replay_ms_min": 0.6881279945373535,
+     "replay_ms_max": 0.6922240257263184,
+     "us_per_allreduce": 3.5946667194366455,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B3_coop_small_class",
+     "n": 8,
+     "rank": 0,
+     "replay_ms_median": 0.9036799967288971,
+     "replay_ms_min": 0.9021440148353577,
+     "replay_ms_max": 0.9052159786224365,
+     "us_per_allreduce": 4.706666649629672,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B3_coop_small_class",
+     "n": 32,
+     "rank": 0,
+     "replay_ms_median": 1.7653759717941284,
+     "replay_ms_min": 1.763327956199646,
+     "replay_ms_max": 1.7663999795913696,
+     "us_per_allreduce": 9.194666519761086,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B3_coop_small_class",
+     "n": 128,
+     "rank": 0,
+     "replay_ms_median": 5.183487892150879,
+     "replay_ms_min": 5.182464122772217,
+     "replay_ms_max": 5.185535907745361,
+     "us_per_allreduce": 26.99733277161916,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B3_coop_small_class+peer_late_5ms",
+     "n": 1,
+     "rank": 0,
+     "replay_ms_median": 5.203968048095703,
+     "replay_ms_min": 5.202943801879883,
+     "replay_ms_max": 5.2060160636901855,
+     "us_per_allreduce": 27.104000250498455,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B3_coop_small_class+peer_late_15ms",
+     "n": 1,
+     "rank": 0,
+     "replay_ms_median": 14.211071968078613,
+     "replay_ms_min": 14.209024429321289,
+     "replay_ms_max": 14.214143753051758,
+     "us_per_allreduce": 74.01599983374278,
+     "equal_to_sum": true,
+     "max_abs_diff": 0.0
+    },
+    {
+     "label": "B3_coop_small_class+negative_control",
+     "n": 1,
+     "rank": 0,
+     "replay_ms_median": 0.6963199973106384,
+     "replay_ms_min": 0.694271981716156,
+     "replay_ms_max": 0.6983680129051208,
+     "us_per_allreduce": 3.626666652659575,
+     "equal_to_sum": false,
+     "max_abs_diff": 4.859375,
+     "flips": true
+    }
+   ]
+  }
+ ]
+}

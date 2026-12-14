@@ -1,0 +1,144 @@
+{
+ "what": "correct",
+ "reducer": "small",
+ "dtype": "float32",
+ "prompt_tokens": 5000,
+ "group": [
+  {
+   "unique_name": "coop:0",
+   "device": "cuda:0",
+   "rank_in_group": 0,
+   "ca_comm_before": null,
+   "pynccl_disabled": false,
+   "ca_comm_after": "CoopAllreduce"
+  },
+  {
+   "unique_name": "coop:0",
+   "device": "cuda:1",
+   "rank_in_group": 1,
+   "ca_comm_before": null,
+   "pynccl_disabled": false,
+   "ca_comm_after": "CoopAllreduce"
+  }
+ ],
+ "layers": [
+  {
+   "memory_bytes": 2468298752,
+   "num_heads": 8,
+   "num_kv_heads": 8,
+   "qkv_shape": [
+    3072,
+    2048
+   ],
+   "o_shape": [
+    2048,
+    1024
+   ],
+   "gate_up_shape": [
+    5632,
+    2048
+   ],
+   "down_shape": [
+    2048,
+    2816
+   ],
+   "attn_backend": "TRITON_ATTN",
+   "bind_half": 0,
+   "attn_modules": 96
+  },
+  {
+   "memory_bytes": 2468298752,
+   "num_heads": 8,
+   "num_kv_heads": 8,
+   "qkv_shape": [
+    3072,
+    2048
+   ],
+   "o_shape": [
+    2048,
+    1024
+   ],
+   "gate_up_shape": [
+    5632,
+    2048
+   ],
+   "down_shape": [
+    2048,
+    2816
+   ],
+   "attn_backend": "TRITON_ATTN",
+   "bind_half": 1,
+   "attn_modules": 96
+  }
+ ],
+ "prompt_kv": {
+  "first": [
+   {
+    "token": 47861,
+    "logprob": -2.4144153594970703
+   },
+   {
+    "token": 47861,
+    "logprob": -2.4144153594970703
+   }
+  ],
+  "seconds": 3.871725156903267
+ },
+ "correct": {
+  "tokens": [
+   47861,
+   837,
+   701,
+   416,
+   11161,
+   2893,
+   253,
+   5078,
+   284,
+   1643,
+   1495,
+   502,
+   7336,
+   982,
+   30042,
+   1643,
+   281,
+   1055,
+   30,
+   1350,
+   338,
+   506,
+   3869,
+   732,
+   623,
+   1805,
+   1800,
+   1250,
+   30,
+   1069,
+   592,
+   1730,
+   288
+  ],
+  "A_equals_B": true,
+  "equals_vllm_single": true,
+  "equals_hf": true,
+  "agree_vllm_single": 33,
+  "first_logprob_A": [
+   -0.9646060466766357,
+   -1.5549776554107666,
+   -0.7482814192771912
+  ],
+  "negative_1_tokens_same_as_normal": 2,
+  "negative_1_flips": true,
+  "negative_2_tokens_same_as_normal": 1,
+  "negative_2_flips": true,
+  "negative_2_A_equals_B": true,
+  "repeat_after_negatives_equal": true,
+  "pass": true
+ },
+ "shutdown_seconds": [
+  2.915224861353636,
+  2.797108244150877
+ ]
+}

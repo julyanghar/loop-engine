@@ -1,0 +1,1 @@
+{"hf_overrides": {}, "llm_kwargs": {"kv_cache_memory_bytes": 34359738368}, "extra_args": {}, "dtype": "bfloat16", "max_tokens": 256, "rows": [{"batch": 32, "seconds": 4.974618103355169, "ms_per_step": 19.43210196623113}, {"batch": 128, "seconds": 9.858006682246923, "ms_per_step": 38.507838602527045}]}

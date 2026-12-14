@@ -1,0 +1,69 @@
+{
+ "rows_of_small_graph": [
+  1,
+  2,
+  4,
+  8,
+  16,
+  32,
+  64,
+  128,
+  256,
+  512
+ ],
+ "graphs": {
+  "own": {
+   "pool": [
+    0,
+    3
+   ],
+   "reserved_growth_bytes": -153092096,
+   "output_ptrs": [
+    139749436166144,
+    139749436178432,
+    139749436203008,
+    139749436252160,
+    139749436350464,
+    139749436547072,
+    139749436940288,
+    139749437726720,
+    139749298798592,
+    139749287395328
+   ]
+  },
+  "global": {
+   "pool": [
+    0,
+    1
+   ],
+   "reserved_growth_bytes": 25165824,
+   "output_ptrs": [
+    139749299851264,
+    139749299863552,
+    139749299888128,
+    139749299937280,
+    139749300035584,
+    139749300232192,
+    139749300625408,
+    139749301411840,
+    139749302992896,
+    139748339351552
+   ]
+  }
+ },
+ "replays_own": 64,
+ "replays_global": 64,
+ "own_pool_vs_no_replay": {
+  "prompts_with_same_tokens": "8/8",
+  "prompts_bitwise_same": "8/8"
+ },
+ "global_pool_vs_no_replay": {
+  "prompts_with_same_tokens": "8/8",
+  "prompts_bitwise_same": "8/8"
+ },
+ "no_replay_again_vs_first": {
+  "prompts_with_same_tokens": "8/8",
+  "prompts_bitwise_same": "8/8"
+ },
+ "verdict": "没复现：两种重放都没改输出"
+}

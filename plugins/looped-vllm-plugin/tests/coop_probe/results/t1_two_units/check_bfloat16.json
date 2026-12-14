@@ -1,0 +1,250 @@
+{
+ "dtype": "bfloat16",
+ "X": {
+  "tokens_returned": [
+   64,
+   64,
+   64,
+   64,
+   64,
+   64,
+   64,
+   64
+  ],
+  "h1": {
+   "tokens": "512/512",
+   "logprob_steps_identical": "512/512",
+   "max_abs_dlogprob": 0.0
+  },
+  "h1_other_card": {
+   "tokens": "425/512",
+   "logprob_steps_identical": "57/425",
+   "max_abs_dlogprob": 0.8143167495727539,
+   "bitwise": false
+  },
+  "r1": {
+   "tokens": "512/512",
+   "logprob_steps_identical": "512/512",
+   "max_abs_dlogprob": 0.0,
+   "bitwise": true
+  },
+  "r0": {
+   "tokens": "512/512",
+   "logprob_steps_identical": "512/512",
+   "max_abs_dlogprob": 0.0,
+   "bitwise": true
+  },
+  "r0_vs_r1": {
+   "tokens": "512/512",
+   "logprob_steps_identical": "512/512",
+   "max_abs_dlogprob": 0.0
+  },
+  "r1_vs_h1": {
+   "tokens": "512/512",
+   "logprob_steps_identical": "512/512",
+   "max_abs_dlogprob": 0.0
+  }
+ },
+ "Y": {
+  "tokens_returned": [
+   64,
+   64,
+   64,
+   64,
+   64,
+   64,
+   64,
+   64,
+   64,
+   64
+  ],
+  "h1": {
+   "tokens": "640/640",
+   "logprob_steps_identical": "640/640",
+   "max_abs_dlogprob": 0.0
+  },
+  "h1_other_card": {
+   "tokens": "500/640",
+   "logprob_steps_identical": "88/500",
+   "max_abs_dlogprob": 0.6270990371704102,
+   "bitwise": false
+  },
+  "r1": {
+   "tokens": "500/640",
+   "logprob_steps_identical": "88/500",
+   "max_abs_dlogprob": 0.6270990371704102,
+   "bitwise": false
+  },
+  "r0": {
+   "tokens": "500/640",
+   "logprob_steps_identical": "88/500",
+   "max_abs_dlogprob": 0.6270990371704102,
+   "bitwise": false
+  },
+  "r0_vs_r1": {
+   "tokens": "640/640",
+   "logprob_steps_identical": "640/640",
+   "max_abs_dlogprob": 0.0
+  },
+  "r1_vs_h1": {
+   "tokens": "500/640",
+   "logprob_steps_identical": "88/500",
+   "max_abs_dlogprob": 0.6270990371704102
+  }
+ },
+ "Z": {
+  "tokens_returned": [
+   64,
+   64,
+   64,
+   64
+  ],
+  "h1": {
+   "tokens": "256/256",
+   "logprob_steps_identical": "256/256",
+   "max_abs_dlogprob": 0.0
+  },
+  "h1_other_card": {
+   "tokens": "256/256",
+   "logprob_steps_identical": "1/256",
+   "max_abs_dlogprob": 0.5624465942382812,
+   "bitwise": false
+  },
+  "r1": {
+   "tokens": "256/256",
+   "logprob_steps_identical": "1/256",
+   "max_abs_dlogprob": 0.5624465942382812,
+   "bitwise": false
+  },
+  "r0": {
+   "tokens": "256/256",
+   "logprob_steps_identical": "1/256",
+   "max_abs_dlogprob": 0.5624465942382812,
+   "bitwise": false
+  },
+  "r0_vs_r1": {
+   "tokens": "256/256",
+   "logprob_steps_identical": "256/256",
+   "max_abs_dlogprob": 0.0
+  },
+  "r1_vs_h1": {
+   "tokens": "256/256",
+   "logprob_steps_identical": "256/256",
+   "max_abs_dlogprob": 0.0
+  }
+ },
+ "negative_controls": {
+  "A_X_vs_Z_reference": {
+   "tokens": "0/256",
+   "flips": true
+  },
+  "A_X_vs_other_dtype_reference": {
+   "tokens": "211/512",
+   "logprob_steps_identical": "0/211",
+   "flips": true
+  }
+ },
+ "stats": {
+  "A_X": {
+   "steps_with_stats": 66,
+   "max_running_plus_waiting": 8,
+   "within_own_requests": true,
+   "ends_at_zero": true
+  },
+  "B_Y": {
+   "steps_with_stats": 133,
+   "max_running_plus_waiting": 10,
+   "within_own_requests": true,
+   "ends_at_zero": true
+  },
+  "B_Z": {
+   "steps_with_stats": 66,
+   "max_running_plus_waiting": 4,
+   "within_own_requests": true,
+   "ends_at_zero": true
+  },
+  "A_X_sequence_equals_H1_X": true
+ },
+ "bad_log_lines": {
+  "We must use the `spawn`": 0,
+  "conflicting values": 0,
+  "Duplicated timeseries": 0,
+  "sending SIGTERM": 0,
+  "died unexpectedly": 0,
+  "Executor failed": 0
+ },
+ "A_shutdown_seconds": 2.6185420639812946,
+ "B_shutdown_seconds": 2.578421089798212,
+ "worker_card": {
+  "A": [
+   4
+  ],
+  "B": [
+   7
+  ]
+ },
+ "before_after_A_shutdown": [
+  {
+   "gc_freeze_count": 824446,
+   "envs_cache": true,
+   "harness_cuda_initialized": false
+  },
+  {
+   "gc_freeze_count": 375,
+   "envs_cache": false,
+   "harness_cuda_initialized": false
+  }
+ ],
+ "children_after_all": [],
+ "psutil_children_after_all": [
+  [
+   3147893,
+   "python",
+   "/home/yilin/anaconda3/envs/vllm-0.35/bin/python -c from multiprocessing.resource_tracker import main;main(40)"
+  ]
+ ],
+ "workers_left_on_cards": [],
+ "phase3": {
+  "cycles_per_ms": 2498252.2547843494,
+  "cycles": 124912612,
+  "trials": [
+   {
+    "f1_result_seen_after_ms": 51.1476993560791,
+    "f1_call_ms": 0.11444091796875,
+    "f1_gpu_ms": 49.91459846496582,
+    "f2_entered_before_f1_gpu_done_ms": 49.61371421813965,
+    "polls_false": 90
+   },
+   {
+    "f1_result_seen_after_ms": 50.484418869018555,
+    "f1_call_ms": 0.05936622619628906,
+    "f1_gpu_ms": 49.89314079284668,
+    "f2_entered_before_f1_gpu_done_ms": 49.70812797546387,
+    "polls_false": 90
+   },
+   {
+    "f1_result_seen_after_ms": 50.457000732421875,
+    "f1_call_ms": 0.09202957153320312,
+    "f1_gpu_ms": 49.924373626708984,
+    "f2_entered_before_f1_gpu_done_ms": 49.6830940246582,
+    "polls_false": 90
+   },
+   {
+    "f1_result_seen_after_ms": 48.789024353027344,
+    "f1_call_ms": 0.07319450378417969,
+    "f1_gpu_ms": 48.416852951049805,
+    "f2_entered_before_f1_gpu_done_ms": 48.22397232055664,
+    "polls_false": 87
+   },
+   {
+    "f1_result_seen_after_ms": 45.9902286529541,
+    "f1_call_ms": 0.07319450378417969,
+    "f1_gpu_ms": 45.34721374511719,
+    "f2_entered_before_f1_gpu_done_ms": 45.15433311462402,
+    "polls_false": 82
+   }
+  ],
+  "pass": true
+ },
+ "pass": false
+}

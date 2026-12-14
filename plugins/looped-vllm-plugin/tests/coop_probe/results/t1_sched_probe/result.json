@@ -1,0 +1,263 @@
+{
+ "0a": {
+  "depths": {
+   "1": {
+    "converged": true,
+    "schedule_calls": 31,
+    "1_max_requests_per_step": 1,
+    "2_R_chunk_ranges": [
+     [
+      0,
+      2048
+     ],
+     [
+      2048,
+      4096
+     ],
+     [
+      4096,
+      6144
+     ],
+     [
+      6144,
+      8192
+     ],
+     [
+      8192,
+      10240
+     ],
+     [
+      10240,
+      12288
+     ],
+     [
+      12288,
+      14336
+     ],
+     [
+      14336,
+      16000
+     ]
+    ],
+    "2_chunks_scheduled_while_previous_in_flight": "0/7",
+    "3_next_schedule_after_last_chunk": {
+     "R": 1
+    },
+    "3_first_decode_token_scheduled_while_last_chunk_in_flight": false,
+    "4_R_in_finished_req_ids_at_step": 16,
+    "4_R2_in_scheduled_new_reqs_at_step": 16,
+    "4_R2_admitted_not_before_R_finished": true,
+    "R_decode_steps": [
+     9,
+     10,
+     11,
+     12,
+     13,
+     14,
+     15
+    ],
+    "empty_schedule_calls": 1
+   },
+   "2": {
+    "converged": true,
+    "schedule_calls": 33,
+    "1_max_requests_per_step": 1,
+    "2_R_chunk_ranges": [
+     [
+      0,
+      2048
+     ],
+     [
+      2048,
+      4096
+     ],
+     [
+      4096,
+      6144
+     ],
+     [
+      6144,
+      8192
+     ],
+     [
+      8192,
+      10240
+     ],
+     [
+      10240,
+      12288
+     ],
+     [
+      12288,
+      14336
+     ],
+     [
+      14336,
+      16000
+     ]
+    ],
+    "2_chunks_scheduled_while_previous_in_flight": "7/7",
+    "3_next_schedule_after_last_chunk": {
+     "R": 1
+    },
+    "3_first_decode_token_scheduled_while_last_chunk_in_flight": true,
+    "4_R_in_finished_req_ids_at_step": 17,
+    "4_R2_in_scheduled_new_reqs_at_step": 17,
+    "4_R2_admitted_not_before_R_finished": true,
+    "R_decode_steps": [
+     9,
+     10,
+     11,
+     12,
+     13,
+     14,
+     15
+    ],
+    "empty_schedule_calls": 3
+   },
+   "3": {
+    "converged": true,
+    "schedule_calls": 35,
+    "1_max_requests_per_step": 1,
+    "2_R_chunk_ranges": [
+     [
+      0,
+      2048
+     ],
+     [
+      2048,
+      4096
+     ],
+     [
+      4096,
+      6144
+     ],
+     [
+      6144,
+      8192
+     ],
+     [
+      8192,
+      10240
+     ],
+     [
+      10240,
+      12288
+     ],
+     [
+      12288,
+      14336
+     ],
+     [
+      14336,
+      16000
+     ]
+    ],
+    "2_chunks_scheduled_while_previous_in_flight": "7/7",
+    "3_next_schedule_after_last_chunk": {
+     "R": 1
+    },
+    "3_first_decode_token_scheduled_while_last_chunk_in_flight": true,
+    "4_R_in_finished_req_ids_at_step": 18,
+    "4_R2_in_scheduled_new_reqs_at_step": 18,
+    "4_R2_admitted_not_before_R_finished": true,
+    "R_decode_steps": [
+     9,
+     10,
+     11,
+     12,
+     13,
+     14,
+     15
+    ],
+    "empty_schedule_calls": 5
+   }
+  },
+  "5_pool_fits_prompt_not_decode": {
+   "pool_blocks_usable": 250,
+   "free_blocks_at_start": 250,
+   "R_preempted": true,
+   "step": 9,
+   "num_computed_tokens_after": 0,
+   "status_after": "PREEMPTED",
+   "num_preemptions": 1,
+   "schedule_calls_made": 15,
+   "scheduled_after_preemption": [
+    {},
+    {},
+    {},
+    {},
+    {},
+    {}
+   ],
+   "tokens_delivered_to_R": 1
+  },
+  "6_configured_as_pp": {
+   "converged": true,
+   "prefill_chunk_sizes": [
+    8000,
+    4096,
+    3904
+   ],
+   "decode_scheduled_at_schedule_calls": [
+    5,
+    7,
+    9,
+    11,
+    13,
+    15,
+    17
+   ],
+   "gaps_between_decode_schedule_calls": [
+    2,
+    2,
+    2,
+    2,
+    2,
+    2
+   ],
+   "empty_schedule_calls": 10,
+   "schedule_calls": 20
+  },
+  "pass_1_to_4": true
+ },
+ "0b": {
+  "free_at_start": 63,
+  "after_two_requests": {
+   "free": 63,
+   "free_blocks_with_hash": 46,
+   "leading_uncached_free_blocks": 17,
+   "all_hashes_found_in_cache": true
+  },
+  "borrow_20": {
+   "free_before": 63,
+   "free_after": 43,
+   "all_ref_cnt_1": true,
+   "borrowed_blocks_that_had_a_hash": 3,
+   "their_hash_now_misses": true,
+   "their_block_hash_field_cleared": true,
+   "hashes_of_blocks_not_borrowed_still_hit": true
+  },
+  "request_larger_than_free": {
+   "free_blocks": 43,
+   "request_blocks": 47,
+   "in_scheduled_new_reqs": false,
+   "num_scheduled_tokens": {},
+   "free_blocks_after_schedule": 43,
+   "status": "WAITING"
+  },
+  "request_that_fits_behind_it": {
+   "request_blocks": 39,
+   "in_scheduled_new_reqs": false,
+   "num_scheduled_tokens": {}
+  },
+  "free_borrowed_through_other_pool": {
+   "A_free_before": 43,
+   "A_free_after": 63,
+   "B_free_before": 63,
+   "B_free_after": 63,
+   "borrowed_ref_cnt_all_0": true
+  },
+  "pass": true
+ }
+}

@@ -1,0 +1,86 @@
+{
+ "0a": {
+  "page_bytes": 524288,
+  "layouts": {
+   "LBNHC": {
+    "byte_strides_LBHNC_axes": [
+     3145728,
+     524288,
+     512,
+     8192,
+     1
+    ],
+    "view_shape": [
+     6,
+     16,
+     64,
+     256
+    ],
+    "half_views_read_back_equal": true,
+    "write_touches_only_own_bytes": true,
+    "write_changes_every_low_byte": true,
+    "own_bytes": 1572864,
+    "half_view_stride_elements": [
+     262144,
+     256,
+     4096,
+     1
+    ],
+    "half_view_is_contiguous": false,
+    "one_block_half_is_contiguous": false,
+    "half_block_span_bytes": [
+     520192
+    ],
+    "half_block_all_contiguous": false,
+    "half_block_is_256KiB_run": false,
+    "block_start_is_i_B_plus_b_times_page": true
+   },
+   "LBHNC": {
+    "byte_strides_LBHNC_axes": [
+     3145728,
+     524288,
+     32768,
+     512,
+     1
+    ],
+    "view_shape": [
+     6,
+     16,
+     64,
+     256
+    ],
+    "half_views_read_back_equal": true,
+    "write_touches_only_own_bytes": true,
+    "write_changes_every_low_byte": true,
+    "own_bytes": 1572864,
+    "half_view_stride_elements": [
+     262144,
+     16384,
+     256,
+     1
+    ],
+    "half_view_is_contiguous": false,
+    "one_block_half_is_contiguous": true,
+    "half_block_span_bytes": [
+     262144
+    ],
+    "half_block_all_contiguous": true,
+    "half_block_is_256KiB_run": true,
+    "block_start_is_i_B_plus_b_times_page": true
+   }
+  }
+ },
+ "0b": {
+  "tokens": 32,
+  "rows_per_half": {
+   "q_k_v_o": 1024,
+   "gate_up_down": 2816
+  },
+  "max_abs_error_hidden": 1.3322676295501878e-15,
+  "max_abs_error_residual": 4.440892098500626e-16,
+  "hidden_abs_max": 6.752096842022299,
+  "negative_control_max_abs_error_hidden": 1.0662627992512634
+ },
+ "pass_0a": true,
+ "pass_0b": true
+}
