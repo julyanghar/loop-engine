@@ -15,7 +15,10 @@ For the preemption tests (tests/preempt): the extra key "priorities" in llm_kwar
 priority per prompt (cycled; needs "scheduling_policy": "priority"); a prompts file may carry its own
 per-prompt "extra_args" and "max_tokens" lists; with "disable_log_stats": false every result gets
 "num_preemptions" (vLLM's count), and a request the plugin saw restarted with output so far gets
-"resumed_at" (the number of output tokens it had at every restart)."""
+"resumed_at" (the number of output tokens it had at every restart).
+The extra key "sampling" in llm_kwargs_json is merged into every request's SamplingParams, e.g.
+{"repetition_penalty": 1.3} or {"structured_outputs": {"regex": "[a-z ]+"}} (the dict becomes a
+StructuredOutputsParams); with "ignore_eos": false in it a request may stop before max_tokens."""
 import json
 import os
 import sys
@@ -49,6 +52,14 @@ if __name__ == "__main__":
     temperature = llm_kwargs.pop("temperature", 0.0)
     # "priorities": one priority per prompt (cycled if shorter), for scheduling_policy="priority".
     priorities = llm_kwargs.pop("priorities", None)
+    # "sampling": more SamplingParams fields for every request (penalties, structured outputs).
+    sampling = llm_kwargs.pop("sampling", {})
+    # A request may end before max_tokens (the trace then holds at least as many depths as tokens returned).
+    stops_early = "stop_token_ids" in sampling or "stop" in sampling or not sampling.get("ignore_eos", True)
+    if "structured_outputs" in sampling:
+        from vllm.sampling_params import StructuredOutputsParams
+
+        sampling["structured_outputs"] = StructuredOutputsParams(**sampling["structured_outputs"])
     kwargs.update(llm_kwargs)  # llm_kwargs may override the defaults above
     llm = LLM(**kwargs)
     per_prompt = extra_args if isinstance(extra_args, list) else [extra_args]
@@ -63,12 +74,12 @@ if __name__ == "__main__":
         args = per_prompt[i % len(per_prompt)]
         if args and "exit_trace_from" in args:
             args = {"exit_trace": json.load(open(args["exit_trace_from"]))["results"][i]["exit_depths"]}
-        sp.append(
-            SamplingParams(
-                temperature=temperature, seed=0 if temperature else None, max_tokens=max_tokens[i % len(max_tokens)],
-                logprobs=5, ignore_eos=True, extra_args=args,
-            )
+        fields = dict(
+            temperature=temperature, seed=0 if temperature else None, max_tokens=max_tokens[i % len(max_tokens)],
+            logprobs=5, ignore_eos=True, extra_args=args,
         )
+        fields.update(sampling)
+        sp.append(SamplingParams(**fields))
     start = time.perf_counter()
     if one_by_one:
         outs = [llm.generate([{"prompt_token_ids": p}], [s])[0] for p, s in zip(prompt_ids, sp)]
@@ -143,8 +154,8 @@ if __name__ == "__main__":
                 r["resumed_at"] = resumed[r["request_id"]]
                 r["exit_depths_logged"] = len(depths.get(r["request_id"], []))
             else:
-                # With speculation the last step may commit tokens past max_tokens; they are not returned.
-                assert len(depths[r["request_id"]]) >= n if speculative else len(depths[r["request_id"]]) == n
+                # With speculation the last step may commit tokens past max_tokens (or past a stop token); they are not returned.
+                assert len(depths[r["request_id"]]) >= n if speculative or stops_early else len(depths[r["request_id"]]) == n
             r["exit_depths"] = depths.get(r["request_id"], [])[:n]
             if speculative:
                 # tokens committed by each step, in order: 1 for the step that ends the prompt,

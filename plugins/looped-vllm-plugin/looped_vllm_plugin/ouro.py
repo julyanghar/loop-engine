@@ -60,6 +60,7 @@ from vllm.model_executor.model_loader.weight_utils import (
 from vllm.forward_context import get_forward_context
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionType
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 from vllm.model_executor.models.interfaces import SupportsLoRA
 from vllm.model_executor.models.utils import (
@@ -95,11 +96,12 @@ class FoldedAttention(Attention):
     with the same block ids. With one module per (layer, loop), one attention
     call can only serve rows that are in the same loop. This module holds all
     loops of one layer: it asks vLLM for `num_loops` times the bytes per block
-    and views what it gets as `num_loops` times as many blocks, so that vLLM's
-    block b is this module's blocks b * num_loops + d for the loops d = 0, 1,
-    ... . The loop a row is in is then an offset in its block table and in its
-    slot mapping (LoopedModelState.fold_tables / fold_slots), not a choice of
-    tensor.
+    (as that many times the head slots per block, `num_head_slots` of the KV
+    spec) and views what it gets as `num_loops` times as many blocks, so that
+    vLLM's block b is this module's blocks b * num_loops + d for the loops
+    d = 0, 1, ... . The loop a row is in is then an offset in its block table
+    and in its slot mapping (LoopedModelState.fold_tables / fold_slots), not a
+    choice of tensor.
 
     Needs a KV layout in which a layer's blocks lie one after the other with
     the head axis outermost inside a block: VLLM_KV_CACHE_LAYOUT=LBHNC.
@@ -111,7 +113,12 @@ class FoldedAttention(Attention):
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
         config = super().get_kv_cache_config(vllm_config)
-        spec = dataclasses.replace(config.spec, num_kv_heads=config.spec.num_kv_heads * self.num_loops)
+        if config.spec.num_head_slots is not None:
+            raise NotImplementedError("loop_kv_layout=folded does not support a KV cache that packs its head slots")
+        # More head slots per block, not more KV heads: the backends read the
+        # head count of the spec (FlashInfer plans its kernels with it, Triton
+        # picks its decode kernel by it) and must find the real one there.
+        spec = dataclasses.replace(config.spec, num_head_slots=config.spec.num_kv_heads * self.num_loops)
         return dataclasses.replace(config, spec=spec)
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
@@ -808,13 +815,24 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
     ) -> torch.Tensor | IntermediateTensors:
         if loop_ctl is None:
             return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+        state = self.loop_state
+        if state.ubatching:
+            # vLLM's dual batch overlap: this call is one microbatch of the step
+            # (or the whole step, at offset 0, when vLLM did not split it). vLLM
+            # hands each microbatch its own ids and positions, but loop_ctl
+            # still has the rows of the whole step.
+            offset = dbo_current_ubatch_token_offset()
+            loop_ctl = loop_ctl[offset : offset + positions.shape[-1]]
         if self.model.exit_gate_type == "preloop":
             loop_ctl = self.preloop_ctl(input_ids, inputs_embeds, loop_ctl)
         if self.loop_compact:
             return self.forward_compact(input_ids, positions, inputs_embeds, loop_ctl)
-        hidden_states, self.last_exit_depth = self.model(
-            input_ids, positions, intermediate_tensors, inputs_embeds, loop_ctl
-        )
+        hidden_states, depth = self.model(input_ids, positions, intermediate_tensors, inputs_embeds, loop_ctl)
+        if state.ubatching and state.trace_path:
+            # The microbatches run in threads of their own: each records its rows.
+            state.step_depth[offset : offset + depth.shape[0]] = depth
+            depth = state.step_depth
+        self.last_exit_depth = depth
         return hidden_states
 
     def preloop_ctl(self, input_ids, inputs_embeds, loop_ctl):
@@ -940,6 +958,10 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
         context = get_forward_context()
         full_metadata, full_slots = context.attn_metadata, context.slot_mapping
         try:
+            if wanted is not None and not folded_kv and full_metadata is not None and active.numel():
+                # Only some rows of the step are computed (refill with the shared
+                # layout): the metadata vLLM built for all rows does not fit them.
+                context.attn_metadata, context.slot_mapping = self.loop_state.loop_attn(active, 0)
             for current_ut in range(total_loops if active.numel() else 0):
                 self.last_loop_rows.append(int(active.numel()))
                 if folded_kv and full_metadata is not None:

@@ -172,6 +172,15 @@ class HuginnPPForCausalLM(nn.Module, SupportsPP):
         self.config = config
         if getattr(config, "loop_control", False):
             raise NotImplementedError("HuginnPPForCausalLM does not support loop_control")
+        # 三段以上的 PP 要求开着异步调度（vLLM 的默认）。vLLM 0.35.0 的 PP 把最后一段采样出的 token 晚 pp_size 步才交给
+        # 前面几段（v1/worker/gpu/pp_utils.py 的 PPHandler），按这个节拍排同一条请求的代码只在异步调度的调度器里
+        # （v1/core/sched/async_scheduler.py 的 decode_stagger）。关着异步调度时，单独在跑的一条请求每 2 步 decode 一次：
+        # 两段时正好对上，三段以上前面几段拿到的是旧 token，输出悄悄算错（12/13 实测，见 README）。
+        if vllm_config.parallel_config.pipeline_parallel_size > 2 and not vllm_config.scheduler_config.async_scheduling:
+            raise NotImplementedError(
+                "pipeline_parallel_size > 2 needs async scheduling (vLLM's default): with async_scheduling=False "
+                "vLLM 0.35.0 feeds stale tokens to a request that runs alone, and its output is silently wrong"
+            )
         self.transformer = HuginnPPModel(vllm_config=vllm_config, prefix="transformer")
         # lm_head.weight is stored separately in the checkpoint (see huginn.py)
         if get_pp_group().is_last_rank:

@@ -1,7 +1,7 @@
 """Reference greedy generation with the official HF implementation (lmcache env).
 One prompt at a time, prefill then token-by-token decode with the KV cache.
 Huginn is run with init_scale=0 (all-zero initial state) so that it is deterministic.
-usage: python gen_hf.py <ouro|ouro26|huginn> <prompts.json> <out.json> <dtype> [config_overrides_json]
+usage: python gen_hf.py <ouro|ouro26|nanbeige|huginn> <prompts.json> <out.json> <dtype> [config_overrides_json]
 config_overrides_json is passed to from_pretrained, e.g. '{"total_ut_steps": 2}' loads Ouro with two loops."""
 import json
 import sys
@@ -13,7 +13,10 @@ MODEL = {
     "ouro": "/data/yilin/huggingface/local-models/Ouro-1.4B",
     "ouro26": "/data/yilin/huggingface/local-models/Ouro-2.6B",
     "huginn": "/data/yilin/huggingface/local-models/huginn-0125",
+    "nanbeige": "/data/yilin/huggingface/local-models/Nanbeige4.2-3B",
 }
+# Ouro and Nanbeige take the standard arguments; Huginn needs its own cache class and loop count.
+STANDARD = sys.argv[1] in ("ouro", "ouro26", "nanbeige")
 name, prompts_json, out_path, dtype = sys.argv[1:5]
 overrides = json.loads(sys.argv[5]) if len(sys.argv) > 5 else {}
 dev = "cuda"
@@ -28,7 +31,7 @@ MAX_NEW = 64
 
 
 def forward(ids, past, pos):
-    if name.startswith("ouro"):
+    if STANDARD:
         return model(input_ids=ids, past_key_values=past, use_cache=True)
     return model(
         input_ids=ids,
@@ -45,7 +48,7 @@ with torch.no_grad():
     for p in json.load(open(prompts_json))["prompt_token_ids"]:
         ids = torch.tensor([p], device=dev)
         T = ids.shape[1]
-        if name.startswith("ouro"):
+        if STANDARD:
             past = None
         else:
             past = sys.modules[type(model).__module__].HuginnDynamicCache()

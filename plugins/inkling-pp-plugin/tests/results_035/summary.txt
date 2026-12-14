@@ -1,0 +1,6 @@
+2026-12-13 23:39:45 start arms=['orig1', 'ppimpl1', 'pp2', 'orig1g', 'pp2g'] gpus=['1', '2']
+2026-12-13 23:41:26 orig1 gpus=1 rc=0 101s group_gone=True
+2026-12-13 23:42:21 ppimpl1 gpus=1 rc=0 55s group_gone=True
+2026-12-13 23:43:31 pp2 gpus=1,2 rc=0 70s group_gone=True
+2026-12-13 23:44:32 orig1g gpus=1 rc=0 61s group_gone=True
+2026-12-13 23:45:33 pp2g gpus=1,2 rc=0 60s group_gone=True

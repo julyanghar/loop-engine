@@ -32,6 +32,7 @@ from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.sequence import IntermediateTensors
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 from vllm.model_executor.models.utils import AutoWeightsLoader, PPMissingLayer
 
@@ -401,11 +402,19 @@ class HuginnForCausalLM(nn.Module):
     ) -> torch.Tensor:
         if loop_ctl is None:
             return self.transformer(input_ids, positions, intermediate_tensors, inputs_embeds)
+        state = self.loop_state
+        if state.ubatching:
+            # vLLM's dual batch overlap: this call is one microbatch of the step
+            # and loop_ctl still has the rows of the whole step (see ouro.py).
+            offset = dbo_current_ubatch_token_offset()
+            loop_ctl = loop_ctl[offset : offset + positions.shape[-1]]
         if self.loop_compact:
             return self.forward_compact(input_ids, positions, inputs_embeds, loop_ctl)
-        hidden_states, self.last_exit_depth = self.transformer(
-            input_ids, positions, intermediate_tensors, inputs_embeds, loop_ctl
-        )
+        hidden_states, depth = self.transformer(input_ids, positions, intermediate_tensors, inputs_embeds, loop_ctl)
+        if state.ubatching and state.trace_path:
+            state.step_depth[offset : offset + depth.shape[0]] = depth
+            depth = state.step_depth
+        self.last_exit_depth = depth
         return hidden_states
 
     def forward_compact(

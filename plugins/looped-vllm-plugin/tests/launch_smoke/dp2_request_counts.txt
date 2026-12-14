@@ -1,0 +1,6 @@
+after the 10 requests sent to replica 0:
+vllm:request_success_total{engine="0",finished_reason="length",model_name="Ouro-1.4B"} 10.0
+vllm:request_success_total{engine="1",finished_reason="length",model_name="Ouro-1.4B"} 0.0
+after the 10 requests sent to replica 1:
+vllm:request_success_total{engine="0",finished_reason="length",model_name="Ouro-1.4B"} 10.0
+vllm:request_success_total{engine="1",finished_reason="length",model_name="Ouro-1.4B"} 10.0

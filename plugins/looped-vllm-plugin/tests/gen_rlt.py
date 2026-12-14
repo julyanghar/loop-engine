@@ -12,6 +12,8 @@ options_json keys (all optional):
   min_loops       default 2
   max_loops       default: the model's total_ut_steps
   backend         attention backend, default "torch"
+  gpu_memory_utilization
+                  default 0.5; a larger model needs more (Nanbeige4.2-3B in float32: 0.9)
   exit_mode       "ouro" (default) or "ouro_delayed": the gate's decision takes effect one loop later
   trace_from      a result file: replay the exit depths recorded there for each prompt
                   (vllm-rlt's "trace" exit mode) instead of using the gate
@@ -54,7 +56,9 @@ if __name__ == "__main__":
         )
     engine_options = dict(
         attention_backend=opt.get("backend", "torch"),
-        cache_config=CacheConfig(layout=opt.get("layout", "last_exited"), gpu_memory_utilization=0.5),
+        cache_config=CacheConfig(
+            layout=opt.get("layout", "last_exited"), gpu_memory_utilization=opt.get("gpu_memory_utilization", 0.5)
+        ),
         scheduler_config=SchedulerConfig(
             max_num_seqs=8,
             max_num_batched_tokens=2048,
