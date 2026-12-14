@@ -18,7 +18,9 @@
 | 小测试 3 第 2 部分 | 两张卡之间的求和多快 | 两张 | 行（12/13）。要自己写一个小类 |
 | 小测试 3 第 3 部分 | TP 半份的层一步端到端：输出对不对，和原样 TP=2 差多少 | 两张 | 行（12/13）。前提是半份的层里 RMSNorm 和 RoPE 换成 C kernel |
 
-两张卡的部分用的是 GPU 4 和 7。跑的时候每 5 秒记一次卡上的进程，这两张卡上没有出现过别人的进程。
+| FlashInfer 下的补测 | 定了第一版 decode 用 FlashInfer 以后：接力的半段、8-head 模块、合作的 TP 步在这个后端下对不对 | 一张、两张 | 行（12/13 晚） |
+
+两张卡的部分用的是 GPU 4 和 7（FlashInfer 的补测用的是 GPU 6、7）。跑的时候每 5 秒记一次卡上的进程，这几张卡上没有出现过别人的进程。
 
 ## 小测试 1 第 0 部分：调度和借块（不用卡）
 
@@ -267,6 +269,31 @@ float32 和 bfloat16、两种排列，共 4 组，结果一致：
 
 **和计划不一样的地方。** 拆时间、C kernel 的版本、FlashInfer 下的三次运行都是看到“慢 15.8%”以后加的。
 
+## FlashInfer 下的补测（12/13 晚）
+
+12/13 晚定了第一版 decode 用 FlashInfer（理由见下面“这些结果对结构设计意味着什么”的最后一条）。前面的小测试里，接力的半段和 8-head 模块是在 Triton（float32）和 FlashAttention 2（bfloat16）下验的，合作的 TP 步在 FlashInfer 下只比过一个 token。FlashInfer 的 attention 元数据要先做一次 plan，自己造元数据的路径和另外两个后端不是同一段代码，所以这三项在 FlashInfer 下重做。FlashInfer 不支持 float32，都是 bfloat16。
+
+**接力的半段和 8-head 模块**（`t2_relay.py`，环境变量 `COOP_ATTN_BACKEND=FLASHINFER`，默认排列和 `LBHNC` 各一遍）。两遍结果一致：
+
+- 接力和单卡对照三块最后的隐状态逐位相同；接力选出的第一个 token 和同一个引擎 `generate` 的相同，也和仓库里 PP=2 的输出相同。
+- 负对照 1（清零一块第 2 轮的 KV）logits 最大差 6.26；负对照 2（第 3、4 轮都用第 3 轮的模块）差 0.19。
+- 穿插 `generate` 三次，token 和 log 概率逐位相同。
+- 8-head 模块那一部分通过（输出等于 16-head 模块的前 8 个 head，只写自己那一半）。
+- 一个接力半段 114.0 ms（默认排列）和 114.6 ms（`LBHNC`），是原样 prefill 一半（99.9 和 100.7 ms）的 1.14 倍，和 FlashAttention 2 下的 1.13–1.14 倍一样。
+
+**合作的 TP 步，33 个 token**（`t3_tp_step.py correct_bf16`，RMSNorm、RoPE 用 C kernel，求和用自写的小类）。5,000 token 的 prompt，TP 步不录图跑 32 个 token。bfloat16 下没有 float32 那样的“必须逐 token 相同”的参照，所以和同一个后端下的两个原样运行比（`tests/gen_vllm.py` 一次交一条），只能比到第一次分叉为止：
+
+| 对比 | 结果 |
+|---|---|
+| 两张卡各自得到的 token | 相同 |
+| 对原样单卡（FlashInfer，bfloat16） | 33 / 33 个 token 相同 |
+| 对原样 TP=2（FlashInfer，bfloat16） | 前 12 个相同；第 13 个处原样 TP=2 的前两名 log 概率完全相等（都是 −1.380），两边各选了一个 |
+| 负对照 1（去掉 `down_proj` 之后的求和） | 33 个里只剩 2 个和正常输出相同 |
+| 负对照 2（两张卡都绑前 8 个 head） | 只剩 1 个相同 |
+
+- 通过标准是跑之前写在 `t3_tp_step.py` 开头的：两张卡相同；对每个参照，要么全同，要么第一次分叉处参照前两名的 log 概率差不超过 0.25；两个负对照和正常输出相同的 token 不到一半。都满足。
+- 原样单卡和原样 TP=2 自己也在同一个位置分叉（前 12 个相同）。合作的 TP 步在那里跟的是原样单卡：它的 prompt 的 KV 是两张卡各自整份算的，和原样单卡的算法一样；原样 TP=2 是切开算的，舍入不同。
+
 ## 这些结果对结构设计意味着什么
 
 - 接力步可以直接用单卡模型的层，不用另建一套（设计 6.3 节）。代价是每个半段比原样 prefill 的一半慢 13%–14%。
@@ -281,7 +308,7 @@ float32 和 bfloat16、两种排列，共 4 组，结果一致：
 - KV 池跨进程共享要求 KV 显存定死（设计 6.2、7.4 节）。拷一半 head 最快的做法是“发方收拢、收方一次拉走、再散开”，3.15 GB 用 0.145 s，两种排列一样快，所以排列不必为了拷贝改成 `LBHNC`。
 - 合作组的求和要自己写小类挂上去（设计 6.4 节），不然每个 token 多约 1 ms。
 - 半份的层里 RMSNorm、RoPE 要显式换成 C kernel 的实现（设计 6.4 节），不然 1 行时每步多 5.2 ms。
-- decode 阶段用哪个 attention 后端，要在定第一版之前先定。1 行、历史 16,000 个 token、bfloat16、不锁频时，原样 TP=2 每个 token 的时间比同一个后端的单卡少多少：默认的 FlashAttention 2 下少 14%（34.15 对 39.71 ms），FlashInfer 下少 44%（15.66 对 27.82 ms）。FlashInfer 的单卡已经比 FlashAttention 2 的 TP=2 快。
+- decode 阶段用哪个 attention 后端：12/13 晚定了第一版用 FlashInfer，接力的半段、8-head 模块、合作的 TP 步在这个后端下都补测过（上一节）。依据：1 行、历史 16,000 个 token、bfloat16、不锁频时，原样 TP=2 每个 token 的时间比同一个后端的单卡少多少：默认的 FlashAttention 2 下少 14%（34.15 对 39.71 ms），FlashInfer 下少 44%（15.66 对 27.82 ms）。FlashInfer 的单卡已经比 FlashAttention 2 的 TP=2 快。
 - 比 bfloat16 的输出时，两边每步的 token 预算和编译产物都要是同一份，否则 token 会在平局处分叉；拿不准就在 float32 下比。
 
 ## 重跑
@@ -311,6 +338,8 @@ bash tests/coop_probe/t3_run.sh $O allreduce                              # 第 
 bash tests/coop_probe/t3_run.sh $O tp_correct tp_correct_ck               # 第 3 部分，正确性
 bash tests/coop_probe/t3_run.sh $O tp_speed tp_speed_ck tp_speed_ck2 tp_speed_pynccl_ck tp_diag   # 第 3 部分，快慢和拆时间
 bash tests/coop_probe/t3_run.sh $O tp_ref tp_ref2 tp_ref1 tp_ref1_fi tp_ref_fi tp_speed_ck_fi     # 原样对照和 FlashInfer
+bash tests/coop_probe/t3_run.sh $O tp_ref_fi_single tp_ref_fi_tp2 tp_correct_fi                    # FlashInfer、bfloat16 下的正确性：两个参照，再合作的 TP 步
+bash tests/coop_probe/t2_relay.sh <卡号> $O/t2_relay bf16_fi bf16_fi_lbhnc                         # 接力的半段和 8-head 模块，FlashInfer
 ./run035.sh tests/coop_probe/nvml_summary.py $O/t3_tp_step               # 每次运行两张卡的频率、功耗
 ```
 

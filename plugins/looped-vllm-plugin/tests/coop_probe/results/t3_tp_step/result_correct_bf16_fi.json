@@ -1,0 +1,163 @@
+{
+ "what": "correct_bf16",
+ "reducer": "small",
+ "c_kernels": true,
+ "dtype": "bfloat16",
+ "prompt_tokens": 5000,
+ "group": [
+  {
+   "unique_name": "coop:0",
+   "device": "cuda:0",
+   "rank_in_group": 0,
+   "ca_comm_before": null,
+   "pynccl_disabled": false,
+   "ca_comm_after": "CoopAllreduce"
+  },
+  {
+   "unique_name": "coop:0",
+   "device": "cuda:1",
+   "rank_in_group": 1,
+   "ca_comm_before": null,
+   "pynccl_disabled": false,
+   "ca_comm_after": "CoopAllreduce"
+  }
+ ],
+ "layers": [
+  {
+   "memory_bytes": 1248530432,
+   "num_heads": 8,
+   "num_kv_heads": 8,
+   "qkv_shape": [
+    3072,
+    2048
+   ],
+   "o_shape": [
+    2048,
+    1024
+   ],
+   "gate_up_shape": [
+    5632,
+    2048
+   ],
+   "down_shape": [
+    2048,
+    2816
+   ],
+   "attn_backend": "FLASHINFER",
+   "bind_half": 0,
+   "attn_modules": 96
+  },
+  {
+   "memory_bytes": 1248530432,
+   "num_heads": 8,
+   "num_kv_heads": 8,
+   "qkv_shape": [
+    3072,
+    2048
+   ],
+   "o_shape": [
+    2048,
+    1024
+   ],
+   "gate_up_shape": [
+    5632,
+    2048
+   ],
+   "down_shape": [
+    2048,
+    2816
+   ],
+   "attn_backend": "FLASHINFER",
+   "bind_half": 1,
+   "attn_modules": 96
+  }
+ ],
+ "prompt_kv": {
+  "first": [
+   {
+    "token": 47861,
+    "logprob": -2.4734222888946533
+   },
+   {
+    "token": 47861,
+    "logprob": -2.4734222888946533
+   }
+  ],
+  "seconds": 1.791871152818203
+ },
+ "correct": {
+  "tokens": [
+   47861,
+   837,
+   701,
+   416,
+   11161,
+   2893,
+   253,
+   5078,
+   284,
+   1643,
+   1495,
+   502,
+   7336,
+   982,
+   30042,
+   1643,
+   281,
+   1055,
+   30,
+   1350,
+   338,
+   506,
+   3869,
+   732,
+   623,
+   1805,
+   1800,
+   1250,
+   30,
+   1069,
+   592,
+   1730,
+   288
+  ],
+  "A_equals_B": true,
+  "first_logprob_A": [
+   -0.9304506778717041,
+   -1.530129075050354,
+   -0.7350379228591919
+  ],
+  "stock_single": {
+   "tokens_before_first_disagreement": 33,
+   "reference_top2_gap_there": null,
+   "reference_top2_there": null,
+   "my_token_there": null
+  },
+  "stock_tp2": {
+   "tokens_before_first_disagreement": 12,
+   "reference_top2_gap_there": 0.0,
+   "reference_top2_there": [
+    [
+     736,
+     -1.37994384765625
+    ],
+    [
+     7336,
+     -1.37994384765625
+    ]
+   ],
+   "my_token_there": 7336
+  },
+  "negative_1_tokens_same_as_normal": 2,
+  "negative_1_flips": true,
+  "negative_2_tokens_same_as_normal": 1,
+  "negative_2_flips": true,
+  "negative_2_A_equals_B": true,
+  "repeat_after_negatives_equal": true,
+  "pass": true
+ },
+ "shutdown_seconds": [
+  3.3834774903953075,
+  3.7877566032111645
+ ]
+}

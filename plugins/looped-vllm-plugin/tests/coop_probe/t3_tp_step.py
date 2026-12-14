@@ -18,7 +18,15 @@ prompt 的 KV 由两张卡各自用单卡模型的层整份算一遍（小测试
   判读：两边量的不完全一样（合作一侧只有 GPU 上的图重放，原样 TP=2 含调度和主机时间），只看量级：
   差在 10% 以内（分母是原样 TP=2 的每 token 时间）就算可以进正式的 3% 比较。
 
-用法：python t3_tp_step.py <输出目录> <correct|speed> <small|pynccl> [ck] [标签]
+bfloat16 下的正确性（correct_bf16，12/13 晚定第一版 decode 用 FlashInfer 以后加的；FlashInfer 不支持 float32）：
+  和 correct 一样跑 5,000 token 的 prompt 加 32 个 TP 步，但参照换成同一个 attention 后端下的原样单卡和原样 TP=2
+  （tests/gen_vllm.py 一次交一条跑出来的两个文件，路径由环境变量 COOP_REF_SINGLE、COOP_REF_TP2 给）。
+  bfloat16 的舍入会让贪心在前两名打平的位置选到不同的 token，而且三边算 prompt 的 KV 的方式不同（这里是两张卡各自整份算，
+  原样 TP=2 是切开算），所以只能比到第一次分叉为止。
+  通过（跑之前写下）：两张卡各自得到的 token 相同；对两个参照，要么 33 个 token 全同，要么第一次分叉处参照前两名的
+  log 概率差不超过 0.25（bfloat16 在这个量级的两档）；两个负对照都要翻（和正常输出相同的 token 不到一半）。
+
+用法：python t3_tp_step.py <输出目录> <correct|correct_bf16|speed> <small|pynccl> [ck] [标签]
       ck：半份的层里 RMSNorm、RoPE 用 C kernel（见 _ir_c_kernels）
 环境：CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<两张卡> VLLM_WORKER_MULTIPROC_METHOD=spawn；
       float32 另加 TRITON_F32_DEFAULT=ieee TRITON_CACHE_DIR=<目录>
@@ -382,6 +390,9 @@ def main():
     if what == "correct":
         dtype, kv, max_len = "float32", 16 << 30, 8192
         prompt = long_prompts[8]
+    elif what == "correct_bf16":
+        dtype, kv, max_len = "bfloat16", 16 << 30, 8192
+        prompt = long_prompts[8]
     else:
         dtype, kv, max_len = "bfloat16", 16 << 30, 20000
         both_long = long_prompts[8] + long_prompts[9]
@@ -406,22 +417,41 @@ def main():
     assert first[0]["token"] == first[1]["token"]
     token0 = first[0]["token"]
 
-    if what == "correct":
+    if what in ("correct", "correct_bf16"):
         def generate(variant):
             return both(units, rpc_tp_generate, (blocks[0], len(prompt), token0, 32, variant), (blocks[1], len(prompt), token0, 32, variant))
 
-        refs = {
-            "vllm_single": json.load(open(os.path.join(TESTS, "out_ouro_long_vllm035_fp32_single.json")))["results"][8]["token_ids"][:33],
-            "hf": json.load(open(os.path.join(TESTS, "out_ouro_long_hf_fp32.json")))["results"][8]["token_ids"][:33],
-        }
+        if what == "correct":
+            refs = {
+                "vllm_single": json.load(open(os.path.join(TESTS, "out_ouro_long_vllm035_fp32_single.json")))["results"][8]["token_ids"][:33],
+                "hf": json.load(open(os.path.join(TESTS, "out_ouro_long_hf_fp32.json")))["results"][8]["token_ids"][:33],
+            }
+        else:
+            stock = {
+                "stock_single": json.load(open(os.environ["COOP_REF_SINGLE"]))["results"][8],
+                "stock_tp2": json.load(open(os.environ["COOP_REF_TP2"]))["results"][8],
+            }
         out = generate("normal")
         mine = [token0] + out[0]["tokens"]
-        correct = {
-            "tokens": mine, "A_equals_B": out[0]["tokens"] == out[1]["tokens"],
-            "equals_vllm_single": mine == refs["vllm_single"], "equals_hf": mine == refs["hf"],
-            "agree_vllm_single": sum(a == b for a, b in zip(mine, refs["vllm_single"])),
-            "first_logprob_A": out[0]["logprobs"][:3],
-        }
+        if what == "correct":
+            correct = {
+                "tokens": mine, "A_equals_B": out[0]["tokens"] == out[1]["tokens"],
+                "equals_vllm_single": mine == refs["vllm_single"], "equals_hf": mine == refs["hf"],
+                "agree_vllm_single": sum(a == b for a, b in zip(mine, refs["vllm_single"])),
+                "first_logprob_A": out[0]["logprobs"][:3],
+            }
+        else:
+            correct = {"tokens": mine, "A_equals_B": out[0]["tokens"] == out[1]["tokens"], "first_logprob_A": out[0]["logprobs"][:3]}
+            for name, ref in stock.items():
+                theirs = ref["token_ids"][:33]
+                first = next((j for j in range(33) if mine[j] != theirs[j]), 33)
+                top = ref["top_logprobs"][first] if first < 33 else None
+                correct[name] = {
+                    "tokens_before_first_disagreement": first,
+                    "reference_top2_gap_there": None if top is None else top[0][1] - top[1][1],
+                    "reference_top2_there": None if top is None else [list(x) for x in top[:2]],
+                    "my_token_there": None if first == 33 else mine[first],
+                }
         # 负对照 1：去掉 down_proj 之后的求和
         n1 = generate("no_down_reduce")
         neg1 = [token0] + n1[0]["tokens"]
@@ -438,10 +468,17 @@ def main():
         B.rpc(rpc_build_layers, 1)
         again = generate("normal")
         correct["repeat_after_negatives_equal"] = [token0] + again[0]["tokens"] == mine
-        correct["pass"] = bool(
-            correct["equals_vllm_single"] and correct["equals_hf"] and correct["A_equals_B"]
-            and correct["negative_1_flips"] and correct["negative_2_flips"]
-        )
+        if what == "correct":
+            correct["pass"] = bool(
+                correct["equals_vllm_single"] and correct["equals_hf"] and correct["A_equals_B"]
+                and correct["negative_1_flips"] and correct["negative_2_flips"]
+            )
+        else:
+            near_tie = all(
+                correct[name]["reference_top2_gap_there"] is None or correct[name]["reference_top2_gap_there"] <= 0.25 for name in stock
+            )
+            flips = correct["negative_1_tokens_same_as_normal"] < 17 and correct["negative_2_tokens_same_as_normal"] < 17
+            correct["pass"] = bool(correct["A_equals_B"] and near_tie and flips)
         result["correct"] = correct
         print("correct:", json.dumps(correct), flush=True)
     else:

@@ -5,6 +5,7 @@
 #   allreduce                           第 2 部分：合作组的求和
 #   tp_correct tp_correct_pynccl        第 3 部分：TP 半份的层，正确性（float32）
 #   tp_speed tp_speed_pynccl tp_ref     第 3 部分：快慢（bfloat16）和原样 TP=2 对照
+#   tp_ref_fi_single tp_ref_fi_tp2 tp_correct_fi   第 3 部分：bfloat16、FlashInfer 下的正确性（先两个参照，再合作的 TP 步）
 # 卡：默认 GPU 4、7；被别人占了就换 5、6 里空闲的。运行期间卡上出现别人的进程，那一次作废。
 BASE=$1; shift
 source "$(dirname "$0")/common.sh"
@@ -51,6 +52,10 @@ for part in "$@"; do
     tp_ref1_fi)       run t3_tp_step ref_tp1_fi 2400 COOP_ATTN_BACKEND=FLASHINFER -- $C/t3_tp_ref.py $BASE/t3_tp_step 1 tp1_fi ;;
     tp_ref_fi)        run t3_tp_step ref_tp2_fi 2400 COOP_ATTN_BACKEND=FLASHINFER -- $C/t3_tp_ref.py $BASE/t3_tp_step 2 tp2_fi ;;
     tp_speed_ck_fi)   run t3_tp_step speed_small_ck_fi 2400 COOP_ATTN_BACKEND=FLASHINFER -- $C/t3_tp_step.py $BASE/t3_tp_step speed small ck speed_small_ck_fi ;;
+    # 12/13 晚定第一版 decode 用 FlashInfer 以后补的：bfloat16、FlashInfer 下多比一些 token。先跑两个原样的参照（一次交一条），再跑合作的 TP 步。
+    tp_ref_fi_single) run t3_tp_step ref_fi_single 2400 -- tests/gen_vllm.py $M tests/prompts_ouro_long.json $BASE/t3_tp_step/ref_fi_single.json bfloat16 8192 '{}' '{"one_by_one": true, "attention_backend": "FLASHINFER", "kv_cache_memory_bytes": 17179869184}' ;;
+    tp_ref_fi_tp2)    run t3_tp_step ref_fi_tp2 2400 -- tests/gen_vllm.py $M tests/prompts_ouro_long.json $BASE/t3_tp_step/ref_fi_tp2.json bfloat16 8192 '{}' '{"one_by_one": true, "attention_backend": "FLASHINFER", "tensor_parallel_size": 2, "kv_cache_memory_bytes": 17179869184}' ;;
+    tp_correct_fi)    run t3_tp_step correct_bf16_fi 2400 COOP_ATTN_BACKEND=FLASHINFER COOP_REF_SINGLE=$BASE/t3_tp_step/ref_fi_single.json COOP_REF_TP2=$BASE/t3_tp_step/ref_fi_tp2.json -- $C/t3_tp_step.py $BASE/t3_tp_step correct_bf16 small ck correct_bf16_fi ;;
     *) echo "unknown part $part" ;;
   esac
 done

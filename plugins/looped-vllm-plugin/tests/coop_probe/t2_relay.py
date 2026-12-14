@@ -25,6 +25,8 @@ X_F、X_A、X_B（引擎不知道这三组块上放了什么，只知道它们�
 用法：python t2_relay.py <Ouro-1.4B 目录> <输出目录> <float32|bfloat16> [标签]
 环境：VLLM_ENABLE_V1_MULTIPROCESSING=0 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<一张卡>
       [VLLM_KV_CACHE_LAYOUT=LBHNC]；float32 另加 TRITON_F32_DEFAULT=ieee TRITON_CACHE_DIR=<目录>
+      [COOP_ATTN_BACKEND=FLASHINFER]：换 attention 后端（不设就是引擎默认：float32 是 Triton，bfloat16 是 FlashAttention 2）。
+      FlashInfer 不支持 float32，只能配 bfloat16。
 """
 import dataclasses
 import json
@@ -119,6 +121,7 @@ def main():
     llm = LLM(
         model=model_dir, trust_remote_code=True, dtype=dtype, max_model_len=8192, seed=0,
         enable_prefix_caching=False, async_scheduling=False, kv_cache_memory_bytes=kv_bytes,
+        **({"attention_backend": os.environ["COOP_ATTN_BACKEND"]} if os.environ.get("COOP_ATTN_BACKEND") else {}),
     )
     result["kv_cache_memory_bytes"] = kv_bytes
     core = llm.llm_engine.engine_core.engine_core
