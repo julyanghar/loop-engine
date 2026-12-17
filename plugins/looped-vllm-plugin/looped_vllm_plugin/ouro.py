@@ -87,6 +87,9 @@ class LoopExitState:
         # exited tokens from the batch instead of substituting their K/V).
         self.done = done
         self.kv: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * num_layers
+        # Write slots of later loops that get this loop's K/V of the first later_rows rows too (loop_run_masked).
+        self.later_slots: list[torch.Tensor] = []
+        self.later_rows = 0
 
 
 class FoldedAttention(Attention):
@@ -313,7 +316,14 @@ class OuroAttention(nn.Module):
                 k = torch.where(done, previous[0], k)
                 v = torch.where(done, previous[1], v)
             exit_state.kv[self.layer_idx] = (k, v)
-        attn_output = self.attn[self.kv_module_of_loop[current_ut]](q, k, v)
+        attn = self.attn[self.kv_module_of_loop[current_ut]]
+        if exit_state is not None:
+            for slots in exit_state.later_slots:
+                n = exit_state.later_rows
+                attn.impl.do_kv_cache_update(
+                    attn, k[:n].view(-1, attn.num_kv_heads, attn.head_size), v[:n].view(-1, attn.num_kv_heads, attn.head_size_v), attn.kv_cache, slots
+                )
+        attn_output = attn(q, k, v)
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -713,10 +723,30 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
         # hf_overrides {"loop_wavefront": true}: wavefront chunked prefill (see
         # LoopedModelState.run_wavefront_step).
         self.loop_wavefront = bool(getattr(config, "loop_wavefront", False))
+        # hf_overrides {"loop_relay": true}: the calls of this card also hold loops of long requests that two
+        # cards compute together (see relay_rounds.py).
+        self.loop_relay = bool(getattr(config, "loop_relay", False))
         # "per_loop", "shared" or "folded" (see OuroAttention).
         self.loop_kv_layout = getattr(config, "loop_kv_layout", "per_loop")
         if self.loop_kv_layout == "folded" and not self.loop_compact:
             raise ValueError("loop_kv_layout=folded needs loop_compact=true")
+        # hf_overrides {"loop_exit_mode": "masked"} (with loop_relay): a step still runs one loop per call, but
+        # a row that has exited stays in the batch and the exit is applied inside the call, as in
+        # OuroModel.forward. The host reads no exit flags back, so the calls of a step are launched without
+        # waiting for the GPU. Early exit then saves no compute; the outputs are the same as with "compact"
+        # (the default: exited rows are dropped from the later calls).
+        self.loop_masked = getattr(config, "loop_exit_mode", "compact") == "masked"
+        if getattr(config, "loop_exit_mode", "compact") not in ("compact", "masked"):
+            raise ValueError("loop_exit_mode must be compact or masked")
+        # hf_overrides {"loop_shrink_rows": N, "loop_shrink_after": k} (with loop_exit_mode=masked): in a step
+        # with at least N own decode rows and nothing else in it, the host reads the exit flags once, after
+        # loop k, and only the rows that go on run the remaining loops. 0: never (exited rows stay in the batch).
+        self.loop_shrink_rows = int(getattr(config, "loop_shrink_rows", 0))
+        self.loop_shrink_after = int(getattr(config, "loop_shrink_after", 3))
+        if self.loop_shrink_rows and not (self.loop_masked and 1 <= self.loop_shrink_after < getattr(config, "total_ut_steps", 4)):
+            raise ValueError("loop_shrink_rows needs loop_exit_mode=masked and 1 <= loop_shrink_after < total_ut_steps")
+        if self.loop_masked and not (self.loop_relay and self.loop_kv_layout == "folded"):
+            raise ValueError("loop_exit_mode=masked needs loop_relay=true and loop_kv_layout=folded")
 
     def get_model_state_cls(self):
         if self.loop_control:
@@ -733,12 +763,18 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
     def loop_graph_state(self, num_rows: int, device) -> dict[str, torch.Tensor]:
         """Static per-row buffers the per-loop CUDA graphs read and update."""
         dtype = next(self.parameters()).dtype
-        return {
+        state = {
             "hidden": torch.zeros(num_rows, self.config.hidden_size, dtype=dtype, device=device),
             "remaining": torch.ones(num_rows, dtype=torch.float32, device=device),
             "pending": torch.zeros(num_rows, dtype=torch.bool, device=device),
             "depth": torch.zeros(num_rows, dtype=torch.float32, device=device),  # loops done so far
         }
+        if self.loop_masked:
+            # Exits applied inside the call: has the row exited, the hidden state at its exit loop, that loop.
+            state["done"] = torch.zeros(num_rows, dtype=torch.bool, device=device)
+            state["out"] = torch.zeros(num_rows, self.config.hidden_size, dtype=dtype, device=device)
+            state["exit_depth"] = torch.zeros(num_rows, dtype=torch.float32, device=device)
+        return state
 
     def loop_graph_begin(self, state, rows, hidden: torch.Tensor) -> None:
         """The given buffer rows (a slice or an index tensor) start a new token
@@ -747,6 +783,9 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
         state["remaining"][rows] = 1.0
         state["pending"][rows] = False
         state["depth"][rows] = 0.0
+        if "done" in state:
+            state["done"][rows] = False
+            state["exit_depth"][rows] = 0.0
 
     def loop_graph_output(self, state, rows) -> torch.Tensor:
         """The hidden state the LM head reads, for the given buffer rows."""
@@ -804,6 +843,54 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
                 key, value = recorder.kv[layer.self_attn.layer_idx]
                 key_stage[:n].copy_(key)
                 value_stage[:n].copy_(value)
+
+    def apply_exits(self, n, hidden, state, ctl) -> None:
+        """What OuroModel.forward does after a loop, for the first n buffer rows: `hidden` is their output of
+        the loop just run. A row that exits now keeps that output in state["out"]."""
+        model = self.model
+        threshold, min_loops, max_loops = ctl[:n].unbind(-1)
+        done = state["done"][:n]
+        gate, _ = model.early_exit_gate(hidden)
+        left = state["remaining"][:n] * (1.0 - torch.sigmoid(gate.squeeze(-1).float()))
+        loops_done = state["depth"][:n] + 1.0
+        reached = (threshold < 1.0) & (1.0 - left >= threshold)
+        pending = state["pending"][:n]
+        if model.exit_gate_type == "lookahead":
+            by_gate = pending.clone()
+            pending.copy_(reached & (min_loops <= loops_done + 1))
+        elif model.exit_delay:
+            by_gate = pending.clone()
+            pending.copy_(reached & (min_loops <= loops_done))
+        else:
+            by_gate = reached & (min_loops <= loops_done)
+        exit_now = ~done & ((max_loops <= loops_done) | by_gate)
+        state["out"][:n].copy_(torch.where(exit_now.unsqueeze(-1), hidden, state["out"][:n]))
+        state["exit_depth"][:n].copy_(torch.where(exit_now, loops_done, state["exit_depth"][:n]))
+        done.copy_(done | exit_now)
+        state["remaining"][:n].copy_(left)
+        state["depth"][:n].copy_(loops_done)
+        state["hidden"][:n].copy_(hidden)
+
+    def loop_run_masked(self, n, hidden, state, positions, ctl, later_slots):
+        """One loop for all rows of `hidden`, with the exits applied inside the call. The first n rows are the
+        unit's own one-token rows (first n rows of the buffers in `state`); rows behind them (prompt chunks,
+        guests) never exit. A row that exited in an earlier call stays in the batch with its output frozen.
+
+        What the later loops must find as the K/V of a token that exited is the K/V of its exit loop. So in a
+        call in which a row may exit, every layer writes the K/V of the first n rows also into the KV of the
+        loops still to come: later_slots, one tensor of write slots per such loop. A row that goes on
+        overwrites them when it runs those loops; a row that has exited writes nothing any more (the caller
+        gives it PAD_SLOT_ID). Nothing is copied aside and nothing is read back by the host."""
+        model = self.model
+        recorder = LoopExitState(None, len(model.layers))
+        recorder.later_slots, recorder.later_rows = later_slots, n
+        residual = None
+        for layer in model.layers[model.start_layer : model.end_layer]:
+            hidden, residual = layer(positions, hidden, 0, residual, recorder)
+        hidden, _ = model.norm(hidden, residual)
+        if n:
+            self.apply_exits(n, hidden[:n], state, ctl)
+        return hidden
 
     def forward(
         self,
@@ -890,6 +977,13 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
             input_ids = input_ids.clamp(min=0)
         hidden = inputs_embeds if inputs_embeds is not None else model.embed_input_ids(input_ids)
         num_tokens = hidden.shape[0]
+        if self.loop_state.guests is not None and self.loop_state.step_req_id is not None and self.loop_state.attn_args is not None:
+            # Round relay: the step's calls also hold the guests of this card.
+            from .relay_rounds import relay_step
+
+            output, self.last_exit_depth, self.last_loop_rows = relay_step(self.loop_state, hidden, positions, loop_ctl)
+            self.loop_state.log_loop_rows(self.last_loop_rows, on_graphs=True)
+            return output
         if self.loop_state.wavefront and self.loop_state.step_has_prompt():
             # Wavefront chunked prefill: a step with a prompt chunk in it.
             output, self.last_exit_depth, self.last_loop_rows, graph_calls = self.loop_state.run_wavefront_step(

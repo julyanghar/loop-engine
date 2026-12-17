@@ -57,3 +57,16 @@ def register():
     from .dbo_probe import install as install_dbo_probe
 
     install_dbo_probe()
+    # LOOPED_UNITS=<N>: one engine-core process that owns N stock single-GPU units (see multi_unit.py).
+    from .multi_unit import install as install_multi_unit
+
+    install_multi_unit()
+    # LOOPED_COOP=1 (with LOOPED_UNITS=2): long requests are computed by the two units in a round relay (see coop.py).
+    from .coop import install as install_coop
+
+    install_coop()
+    # LOOPED_FS=wait|recompute (with LOOPED_UNITS=2 and LOOPED_TP_UNIT): comparison arm in the style of Flying Serving,
+    # the cards regroup into one TP instance while a long request is being served (see fs_style.py).
+    from .fs_style import install as install_fs_style
+
+    install_fs_style()

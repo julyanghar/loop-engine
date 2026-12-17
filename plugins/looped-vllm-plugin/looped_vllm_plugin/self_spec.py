@@ -27,6 +27,10 @@ With num_speculative_tokens = loops / draft_loops this is also WaveFront's
 wavefront decoding; as in WaveFront's code, the tokens in flight may exit early
 by the request's own exit settings.
 
+speculator_options {"mode": "wave", "draft_loops": 2} is WaveFront for the masked
+by-round steps (loop_exit_mode masked): every second call gives a token of every
+request, and a step several (wave.py). num_speculative_tokens = loops / draft_loops - 1.
+
 speculator_options {"mode": "refill"} is not speculation: it is the refill
 mode of per-loop execution, which uses the same interface to let a request
 complete several tokens in a step (LoopedModelState.run_refill_step). Requests
@@ -130,6 +134,16 @@ class LoopSelfSpeculator(BaseSpeculator):
             # inside the forward (run_refill_step): vLLM gets no proposals
             # here, only the rows and the KV reserved for them.
             drafts.fill_(-1)
+            return drafts
+        if state.spec_wave:
+            drafts.fill_(-1)        # the tokens are started inside the forward (wave.py); vLLM only gets the rows for them
+            return drafts
+        if state.masked:
+            from .relay_rounds import draft_masked
+
+            wanted = drafts[:, : drafts.shape[1] if num_speculative_tokens is None else num_speculative_tokens]
+            drafts.fill_(-1)
+            draft_masked(state, input_batch, num_sampled, last_sampled, self.req_states.num_computed_tokens.gpu, wanted)
             return drafts
         # Block mode from here on. draft_sample_method="probabilistic" with another
         # mode is refused when the engine starts (LoopedModelState.__init__).

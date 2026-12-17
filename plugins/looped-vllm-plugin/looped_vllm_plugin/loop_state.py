@@ -103,26 +103,32 @@ from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.distributed.parallel_state import graph_capture
 from vllm.forward_context import create_forward_context, override_forward_context
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata, build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
+from .step_profile import make_profile
+
 
 # Numbers of rows a per-loop CUDA graph is captured for. A loop with n rows runs
 # on the smallest graph that holds them; the extra rows are padding.
-LOOP_GRAPH_SIZES = (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512)
+LOOP_GRAPH_SIZES = (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024)
 
 
-def graph_sizes_for(most):
+# Finer steps for WaveFront: the rows that have exited leave the batch before every last loop (wave.py), and a smaller
+# batch only helps if it runs on a smaller graph.
+WAVE_GRAPH_SIZES = (1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 256, 384, 512, 768, 1024)
+
+
+def graph_sizes_for(most, sizes=LOOP_GRAPH_SIZES):
     """The sizes to capture when a step has at most `most` rows: every size
     below `most` and the first one that holds `most` rows (so that a full step
     runs on a graph too; steps beyond the largest size run eagerly)."""
-    sizes = [s for s in LOOP_GRAPH_SIZES if s < most]
-    if len(sizes) < len(LOOP_GRAPH_SIZES):
-        sizes.append(LOOP_GRAPH_SIZES[len(sizes)])
-    return sizes
+    below = [s for s in sizes if s < most]
+    return below + list(sizes[len(below) : len(below) + 1])
 
 
 class LoopedModelState(DefaultModelState):
@@ -196,6 +202,7 @@ class LoopedModelState(DefaultModelState):
         # host (found when the graphs are captured, see prepare_host_planners),
         # and whether a graph needs a new plan before every loop.
         self.host_planners = []
+        self.profile = make_profile(device)  # LOOPED_STEP_PROFILE: where a by-round step's time goes
         self.replan_every_loop = False
         self.final_graphs = {}  # loop -> CUDA graph writing exit K/V into the later loops' KV
         self.step_ctl_np = None  # this step's loop_ctl rows, on the host
@@ -235,6 +242,8 @@ class LoopedModelState(DefaultModelState):
             self.spec_drafts = spec.num_speculative_tokens
             # A step then has up to 1 + K rows per request.
             self.graph_sizes = graph_sizes_for(self.max_num_reqs * (self.spec_drafts + 1))
+            if getattr(model, "loop_masked", False) and self.max_num_reqs * (self.spec_drafts + 1) > self.graph_sizes[-1]:
+                raise ValueError(f"max_num_seqs * (1 + num_speculative_tokens) = {self.max_num_reqs * (self.spec_drafts + 1)} rows per step, more than loop_exit_mode masked supports ({self.graph_sizes[-1]})")
             self.spec_loops = int((spec.speculator_options or {}).get("draft_loops", 2))
             if not 1 <= self.spec_loops < self.total_loops:
                 raise ValueError(f"draft_loops must be in [1, {self.total_loops})")
@@ -312,22 +321,47 @@ class LoopedModelState(DefaultModelState):
             # other modes would silently fall back to greedy proposals.
             raise ValueError("draft_sample_method=probabilistic is only for the block mode of loop_self")
         self.step_req_id = None  # one request id of the current step; None in dummy runs
+        # Round relay (hf_overrides {"loop_relay": true}): this card also computes some loops of long requests
+        # that two cards share, in the same calls as the loops of its own requests. See relay_rounds.py.
+        self.guests = None
+        if getattr(model, "loop_relay", False):
+            if not (self.use_graphs and self.fold and getattr(model, "loop_masked", False)) or self.wavefront:
+                raise ValueError("loop_relay needs loop_compact, loop_graphs, loop_exit_mode masked and the folded KV layout, without loop_wavefront")
+            from .relay_rounds import Guests
+
+            self.guests = Guests(self)
+        # hf_overrides {"loop_exit_mode": "masked"}: exits applied inside the per-loop graphs (see the model's
+        # loop_run_masked and relay_rounds.relay_step).
+        self.masked = bool(getattr(model, "loop_masked", False))
+        # The block mode of self-speculation is the one the masked steps know (relay_rounds.draft_masked).
+        # WaveFront for these steps: per request slot and lane, the tokens in flight between two steps (see wave.py).
+        self.spec_wave = bool(self.spec_drafts) and (spec.speculator_options or {}).get("mode") == "wave"
+        if self.spec_wave:
+            if not self.masked or self.total_loops % self.spec_loops or self.spec_drafts != self.total_loops // self.spec_loops - 1:
+                raise ValueError(f"wave self-speculation needs loop_exit_mode masked, draft_loops dividing the {self.total_loops} loops, and num_speculative_tokens = loops / draft_loops - 1")
+            if getattr(spec, "draft_sample_method", "greedy") == "probabilistic":
+                raise ValueError("draft_sample_method=probabilistic is only for the block mode of loop_self")
+            n, w = self.max_num_reqs, self.spec_drafts + 1
+            self.wave_valid = torch.zeros((n, w), dtype=torch.bool, device=device)
+            self.wave_token = torch.zeros((n, w), dtype=torch.int64, device=device)
+            self.wave_position = torch.zeros((n, w), dtype=torch.int64, device=device)
+            self.req_greedy = np.ones(n, dtype=bool)
+            self.graph_sizes = graph_sizes_for(n * w, WAVE_GRAPH_SIZES)
+        self.spec_block = bool(self.spec_drafts) and not (self.spec_pipeline or self.spec_refill or self.spec_chain or self.spec_wave)
+        if self.guests is not None and self.spec_drafts and not (self.spec_block or self.spec_wave):
+            raise ValueError("loop_relay runs with the block and wave modes of loop_self only")
+        self.spec_kept = np.zeros(self.max_num_reqs, dtype=np.int64)  # per request slot: draft passes whose state waits for the next step
+        from .round_plans import RoundPlans
+
+        self.round_plans = RoundPlans(self)
+        self.shrink_steps = 0    # steps run masked so far (LOOPED_SHRINK_EVERY)
+        self.masked_plan = None  # what the attention plan in the builders was made for: (rows, padded, guest ids)
 
     def add_request(self, req_index, new_req_data):
         super().add_request(req_index, new_req_data)
         params = new_req_data.sampling_params
         args = (params.extra_args if params is not None else None) or {}
-        threshold = float(args.get("exit_threshold", self.default_threshold))
-        min_loops = int(args.get("min_loops", self.default_min_loops))
-        max_loops = int(args.get("max_loops", self.total_loops))
-        low, high = self.threshold_range
-        if "exit_threshold" in args and not low <= threshold <= high:
-            raise ValueError(f"exit_threshold must be in [{low}, {high}]")
-        if not 1 <= min_loops <= max_loops <= self.total_loops:
-            raise ValueError(
-                f"need 1 <= min_loops <= max_loops <= {self.total_loops}, "
-                f"got min_loops={min_loops}, max_loops={max_loops}"
-            )
+        threshold, min_loops, max_loops = self.request_ctl(args)
         self.req_threshold[req_index] = threshold
         self.req_min_loops[req_index] = min_loops
         self.req_max_loops[req_index] = max_loops
@@ -367,10 +401,16 @@ class LoopedModelState(DefaultModelState):
         elif self.spec_drafts:
             # Pipeline mode: every token in flight may exit early (WaveFront's
             # adaptive depth). Block mode verifies at full depth only.
-            fixed = ("loops", "exit_trace") if self.spec_pipeline else ("exit_threshold", "min_loops", "max_loops", "loops", "exit_trace")
+            # ... unless the step is masked: there the verification applies each token's exit (relay_rounds).
+            fixed = ("loops", "exit_trace") if self.spec_pipeline or self.masked else ("exit_threshold", "min_loops", "max_loops", "loops", "exit_trace")
             if any(key in args for key in fixed):
                 raise ValueError(f"self-speculation in this mode takes none of the per-request keys {fixed}")
             self.spec_position[req_index] = -1  # nothing kept for the new request in this slot
+            self.spec_kept[req_index] = 0
+            if self.spec_wave:
+                self.wave_valid[req_index] = False
+                # Same rule as in refill: the others get one token per step, from the sampler.
+                self.req_greedy[req_index] = params is not None and params.temperature == 0 and params.structured_outputs is None
             if self.spec_pipeline:
                 self.pipe_depths.pop(req_index, None)
                 self.pipe_exit_at.pop(req_index, None)
@@ -456,7 +496,7 @@ class LoopedModelState(DefaultModelState):
 
         num_tokens = per_token.shape[0]
         padded = input_batch.num_tokens_after_padding
-        self.loop_ctl[:num_tokens] = torch.from_numpy(per_token)
+        async_tensor_h2d(per_token, out=self.loop_ctl[:num_tokens])     # a plain assignment would wait for the GPU
         self.loop_ctl[num_tokens:padded] = self.full_depth_row
         inputs["loop_ctl"] = self.loop_ctl[:padded]
 
@@ -489,6 +529,10 @@ class LoopedModelState(DefaultModelState):
     ):
         if self.compact:
             self.attn_args = (input_batch, block_tables, slot_mappings, attn_groups, kv_cache_config)
+        if self.masked and not for_capture and input_batch.num_reqs and input_batch.prefill_len_np[0] > 0:
+            # A real step (made-up batches have no prompt length): relay_step makes its own metadata and
+            # reads none of this. Building it would cost a plan, and with self-speculation a wait for the GPU.
+            return {}
         return super().prepare_attn(
             input_batch,
             cudagraph_mode,
@@ -610,6 +654,8 @@ class LoopedModelState(DefaultModelState):
         _, _, _, attn_groups, kv_cache_config = self.attn_args
         self.g_seq_lens[num_rows:padded] = 0
         self.g_slots[:, num_rows:padded] = PAD_SLOT_ID
+        if self.masked:
+            self.g_base_slots[:, num_rows:padded] = PAD_SLOT_ID   # run_round derives g_slots from it
         torch.clamp(self.g_arange[: padded + 1], max=num_rows, out=self.g_query_start[: padded + 1])
         query_start_cpu = torch.clamp(torch.arange(padded + 1, dtype=torch.int32), max=num_rows)
         bound = torch.zeros(padded, dtype=torch.int32)
@@ -638,7 +684,70 @@ class LoopedModelState(DefaultModelState):
         finally:
             for builder in self.host_planners:
                 builder.enable_cuda_graph = False
+        self.round_plans.plans.pop(padded, None)    # FlashInfer keeps one plan per graph size: what RoundPlans knew of it is gone
         return metadata, build_slot_mappings_by_layer(slots, kv_cache_config)
+
+    def round_kind(self, call, first_exit):
+        """Kind of the call-th call (from 0) of a masked step in which no own row can exit before it has done
+        first_exit loops: (how many later loops also get this call's K/V, can a row have exited before)."""
+        return (self.total_loops - 1 - call if call + 1 >= first_exit else 0, call >= first_exit)
+
+    def round_kinds(self):
+        if self.spec_wave:      # every call has rows in all lanes, and guests can be in any loop
+            return [(0, False)] + [(later, True) for later in range(self.total_loops)]
+        # The last kind is for calls with guests that may exit: they can be in any loop, exited or not.
+        return sorted({self.round_kind(c, f) for c in range(self.total_loops) for f in range(1, self.total_loops + 1)} | {(self.total_loops - 1, True)})
+
+    def run_round(self, n, later, exited):
+        """One round of a masked step on the first n buffer rows, everything it takes: the block table, the
+        write slots and FlashInfer's page ids of every row's loop (read from its state), then the loop itself.
+        Captured as one CUDA graph, so nothing is launched between two rounds."""
+        loop = self.g_state["depth"][:n].to(torch.int64)
+        self.g_block_table[:n] = self.fold_tables((self.g_base_table[:n],), loop)[0]
+        self.repoint_pages(n)
+        base = self.g_base_slots[0, :n]
+        slots = self.fold_slots(base, loop)
+        if exited:
+            slots = torch.where(self.g_state["done"][:n], PAD_SLOT_ID, slots)
+        self.g_slots[0, :n] = slots
+        later_slots = self.later_slots(n, loop, base, later, exited)
+        self.model.loop_run_masked(n, self.g_state["hidden"][:n], self.g_state, self.g_positions[:n], self.g_ctl, later_slots)
+
+    def later_slots(self, n, loop, base, later, exited):
+        """Where a call also writes the K/V of the first n buffer rows: one tensor of write slots for each of the
+        `later` loops after the one a row runs, PAD_SLOT_ID for a row that needs none. Only rows whose request
+        may leave early get any, and not behind the last loop this card keeps for the row: the room of the other
+        loops in a guest's blocks can belong to another long request."""
+        may_exit = (self.g_ctl[:n, 0] < 1.0) | (self.g_ctl[:n, 2] < self.total_loops)
+        if exited:
+            may_exit = may_exit & ~self.g_state["done"][:n]
+        return [torch.where(may_exit & (loop + d <= self.g_last_loop[:n]), self.fold_slots(base, loop + d), PAD_SLOT_ID)
+                for d in range(1, later + 1)]
+
+    def request_ctl(self, args):
+        """(exit threshold, fewest loops, most loops) of a request with these loop settings."""
+        low, high = self.threshold_range
+        if "exit_threshold" in args and not low <= float(args["exit_threshold"]) <= high:
+            raise ValueError(f"exit_threshold must be in [{low}, {high}]")
+        threshold = float(args.get("exit_threshold", self.default_threshold))
+        min_loops, max_loops = int(args.get("min_loops", self.default_min_loops)), int(args.get("max_loops", self.total_loops))
+        if not 1 <= min_loops <= max_loops <= self.total_loops:
+            raise ValueError(f"need 1 <= min_loops <= max_loops <= {self.total_loops}, got min_loops={min_loops}, max_loops={max_loops}")
+        return threshold, min_loops, max_loops
+
+    def repoint_pages(self, padded, table=None):
+        """Folded layout with FlashInfer, between two loops of the same rows: the plan made for the first loop
+        stays valid except for the page ids it copied from the block table, which differ per loop. Copy them
+        again from the block table of the next loop, on the GPU (what the builder does inside a plan)."""
+        if not self.host_planners:
+            return
+        from vllm.v1.attention.backends.flashinfer import _copy_page_indices_kernel
+
+        table = self.g_block_table[:padded] if table is None else table
+        for builder in self.host_planners:
+            _copy_page_indices_kernel[(padded,)](
+                builder.paged_kv_indices, table, table.stride(0), builder.paged_kv_indptr.gpu, BLOCK_SIZE=1024
+            )
 
     def prepare_host_planners(self, rows):
         """Get FlashInfer's metadata builders ready for graphs of up to `rows` rows.
@@ -667,6 +776,11 @@ class LoopedModelState(DefaultModelState):
                 if builder.flashinfer_trtllm_api_decode_kernel is not None:
                     continue  # that decode kernel reads the block table and the lengths on the GPU
                 self.host_planners.append(builder)
+                if self.masked:
+                    # With self-speculation the builder reads the lengths back from the GPU before every plan.
+                    # The masked steps hand it upper bounds and write the lengths on the GPU (round_plans.py).
+                    builder._num_speculative_tokens = 0
+                    builder.reorder_batch_threshold = 1     # every row of a masked step is one token, as without speculation
                 builder._decode_wrappers_cudagraph = {}
                 builder._decode_cudagraph_max_bs = rows
                 if rows > builder.max_num_reqs:
@@ -703,6 +817,7 @@ class LoopedModelState(DefaultModelState):
         self.g_ctl = self.full_depth_row.repeat(rows, 1)
         self.g_exit = torch.zeros(rows, dtype=torch.bool, device=device)
         self.g_token = torch.zeros(rows, dtype=torch.int64, device=device)
+        self.g_last_loop = torch.full((rows,), self.total_loops - 1, dtype=torch.int64, device=device)  # masked steps: see later_slots
         # kv_modules[i][loop]: the Attention module holding, for that loop, the
         # KV of the model's i-th looped attention layer. None with a shared KV.
         self.g_kv_modules = model.loop_graph_kv()
@@ -767,12 +882,23 @@ class LoopedModelState(DefaultModelState):
                     for loop in range(self.total_loops if self.graph_per_loop else 1):
                         if (self.graph_key[loop], n) in loop_graphs:
                             continue
-                        loop_graphs[self.graph_key[loop], n] = capture(
-                            lambda: model.loop_graph_run(
-                                loop, n, self.g_state, self.g_positions, self.g_ctl, self.g_exit, self.g_kv_stage
+                        if self.masked:
+                            for flags in self.round_kinds():
+                                loop_graphs[flags, n] = capture(lambda: self.run_round(n, *flags))
+                            loop_graphs[self.graph_key[loop], n] = loop_graphs[(0, False), n]  # so that the next loops are skipped
+                        else:
+                            loop_graphs[self.graph_key[loop], n] = capture(
+                                lambda: model.loop_graph_run(
+                                    loop, n, self.g_state, self.g_positions, self.g_ctl, self.g_exit, self.g_kv_stage
+                                )
                             )
-                        )
-            if self.g_kv_modules is not None:
+                        if self.masked:
+                            # The capture ran the rows through loops: start the buffers clean.
+                            for name in ("done", "pending"):
+                                self.g_state[name].fill_(False)
+                            self.g_state["depth"].zero_()
+                            self.g_state["remaining"].fill_(1.0)
+            if self.g_kv_modules is not None and not self.masked:
                 for loop in range(1 if self.fold else self.total_loops - 1):
                     self.final_graphs[loop] = capture(lambda: write_exit_kv(loop))
         torch.cuda.synchronize(device)
@@ -797,6 +923,8 @@ class LoopedModelState(DefaultModelState):
         """
         if self.loop_graphs is None:
             self.capture_graphs()
+        profile = self.profile
+        profile.begin("graph")
         input_batch, block_tables, slot_mappings, _, _ = self.attn_args
         n = positions.shape[0]
         num_reqs = input_batch.num_reqs
@@ -850,6 +978,7 @@ class LoopedModelState(DefaultModelState):
         depth = torch.zeros(n, dtype=torch.float32, device=self.device)
         loop_rows = []
         rows_changed = True  # the buffers hold other rows than at the last metadata build
+        profile.mark("fill")
         while n > 0:
             loop_rows.append(n)
             padded = next(s for s in self.graph_sizes if s >= n)
@@ -858,13 +987,16 @@ class LoopedModelState(DefaultModelState):
             if self.fold:
                 self.g_block_table[:n] = self.fold_tables((self.g_base_table[:n],), loop)[0]
                 self.g_slots[0, :n] = self.fold_slots(self.g_base_slots[0, :n], loop)
+            profile.mark("fold")
             if rows_changed or self.replan_every_loop:
                 # The graph does not read this metadata object (it reads the
                 # buffers); building it lets backends that plan on the host
                 # see the rows, as vLLM does before replaying its own graphs.
                 self.graph_attn(n, padded, seq_bound)
                 rows_changed = False
+            profile.mark("plan")
             self.loop_graphs[self.graph_key[loop] if self.graph_per_loop else 0, padded].replay()
+            profile.mark("replay")
 
             done = done + 1
             if not (gate & (min_loops <= done)).any():
@@ -872,6 +1004,7 @@ class LoopedModelState(DefaultModelState):
                 exits = max_loops <= done
             else:
                 exits = self.g_exit[:n].cpu().numpy()  # host waits for the GPU here
+            profile.mark("read_exit")
             if not exits.any():
                 continue
 
@@ -884,6 +1017,7 @@ class LoopedModelState(DefaultModelState):
             exit_done = done[exits]
             depth[exit_tokens] = torch.from_numpy(exit_done).to(self.device, torch.float32)
             self.write_exit_kv(exit_rows, exit_done, loop)
+            profile.mark("exit_out")
 
             keep = np.flatnonzero(~exits)
             n = len(keep)
@@ -897,6 +1031,8 @@ class LoopedModelState(DefaultModelState):
             gate, min_loops, max_loops, seq_bound = gate[keep], min_loops[keep], max_loops[keep], seq_bound[keep_cpu]
             done = done[keep]
             rows_changed = True
+            profile.mark("compact")
+        profile.end(rows=loop_rows)
         return output, depth, loop_rows
 
     # ---- Wavefront chunked prefill -------------------------------------------
