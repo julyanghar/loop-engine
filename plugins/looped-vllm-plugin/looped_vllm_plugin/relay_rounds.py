@@ -51,6 +51,9 @@ SHRINK_EVERY = int(os.environ.get("LOOPED_SHRINK_EVERY", 1))
 # Tests only: LOOPED_SPEC_CHECK=1 checks that every row that joins from a draft pass's state is the token and
 # the position that pass ran on (the host waits for the GPU).
 SPEC_CHECK = os.environ.get("LOOPED_SPEC_CHECK") == "1"
+# For measurements: LOOPED_READOUTS=1 keeps what every decode row would put out after every loop (the 5 largest logits), without
+# self-speculation. The host waits for the GPU. Worker.looped_readouts() hands it over (patched in by __init__.register).
+READOUTS = os.environ.get("LOOPED_READOUTS") == "1"
 # While a card serves long requests, a call is launched only when at most this many earlier calls are unfinished:
 # a guest can join no call that is launched already. 0: no limit (the host runs ahead as without guests).
 CALLS_AHEAD = int(os.environ.get("LOOPED_COOP_CALLS_AHEAD", 1))
@@ -452,12 +455,19 @@ def mixed_call(ls, n, seq_bound, loops, chunks, flags, step, key):
         if n and ls.spec_drafts and ls.host_planners:
             ls.round_plans.patch_prompt_call(metadata, seq_lens, folded)
         step["context"] = create_forward_context(metadata, ls.vllm_config, slot_mapping=build_slot_mappings_by_layer(slots, kv_cache_config))
+        step["metadata"], step["seq_lens"], step["lengths"] = metadata, seq_lens, seq_lens.clone()
         ls.masked_plan = key
     else:
         # The context and the plan point at these two tensors.
         step["folded"].copy_(folded)
         step["slots"].copy_(slots)
-        ls.repoint_pages(folded.shape[0], step["folded"])
+        if n and ls.skip_exited:
+            # Rows that have exited read no K/V from here on: they get a history of one token.
+            step["seq_lens"][:n] = torch.where(ls.g_state["done"][:n], 1, step["lengths"][:n])
+            if ls.host_planners:
+                ls.round_plans.patch_prompt_call(step["metadata"], step["seq_lens"], step["folded"])
+        else:
+            ls.repoint_pages(folded.shape[0], step["folded"])
     later, exited = flags
     if n and exited:
         step["slots"][0, :n] = torch.where(ls.g_state["done"][:n], PAD_SLOT_ID, step["slots"][0, :n])
@@ -538,6 +548,35 @@ def drop_exited_rows(ls, n, seq_bound):
     return m, places, out, exit_depth, seq_bound[keep]
 
 
+def join_groups(ls, req_of_row, index_in_req, tokens_per_req, table, seq_bound):
+    """Verification of the block mode, once all rows of a request are in the same loop: lay them out as one co-read group
+    per request, in the order of their positions (until here the rows drafted last came first). A request with fewer rows
+    than the others has empty ones in front. Returns (requests of the graph, the new place of every row, length bounds)."""
+    from .coread import request_size
+
+    device, members, state, kind = ls.device, ls.spec_drafts + 1, ls.g_state, ls.block_passes.kinds[0]
+    n = len(req_of_row)
+    reqs, request = np.unique(req_of_row, return_inverse=True)
+    place = request * members + members - tokens_per_req[req_of_row] + index_in_req
+    P = request_size(len(reqs))
+    where, rows = async_tensor_h2d(place.astype(np.int64), device), slice(0, P * members)
+    moved = [b[:n].clone() for b in (*state.values(), ls.g_positions, ls.g_ctl, ls.g_last_loop)]
+    slots = ls.g_base_slots[0, :n].clone()
+    state["done"][rows], state["depth"][rows] = True, float(ls.spec_loops)
+    ls.g_positions[rows], ls.g_base_slots[0, rows] = 0, PAD_SLOT_ID
+    for b, old in zip((*state.values(), ls.g_positions, ls.g_ctl, ls.g_last_loop), moved):
+        b[where] = old
+    ls.g_base_slots[0, where] = slots
+    # The last row of every group is the request's last one.
+    last = np.flatnonzero(index_in_req == tokens_per_req[req_of_row] - 1)
+    last = last[np.argsort(request[last])]
+    last_dev = async_tensor_h2d(last, device)
+    kind.base_table[: len(reqs)] = table[last_dev]
+    kind.seq_lens[:P] = members
+    kind.seq_lens[: len(reqs)] = (moved[len(state)][last_dev] + 1).to(kind.seq_lens.dtype)
+    return P, where, np.maximum(seq_bound.numpy()[last], members)
+
+
 def store_chunks(ls, chunks, output, depth):
     """The own prompt chunks of a step have done all loops: their rows of the step's output."""
     for c in chunks:
@@ -569,6 +608,9 @@ def relay_step(ls, embeddings, positions, loop_ctl):
     Those "kept" rows wait while the "fresh" ones do loops 0 .. d-1, and join at loop d from the states the
     draft passes left, so every call still runs one loop, the same for all own rows."""
     model, device = ls.model, ls.device
+    if ls.flight is not None and ls.flight.stale():
+        ls.flight.allocate()
+        ls.loop_graphs = {}
     if ls.loop_graphs is None:
         ls.capture_graphs()
     profile = ls.profile
@@ -594,10 +636,15 @@ def relay_step(ls, embeddings, positions, loop_ctl):
         chunks.append(dict(rows=rows, state=state, position=positions[rows].to(torch.int64).clone(), length=int(tokens_per_req[r]),
                            end=int(bound[r]), loop=0, table=block_tables[0][r]))
 
-    if ls.spec_wave and not prefilling.all():
-        from .wave import wave_calls
+    ls.step_log.begin((~prefilling).sum(), sum(c["length"] for c in chunks))
+    if (ls.spec_wave or ls.flight is not None) and not prefilling.all():
+        if ls.spec_wave:
+            from .wave import wave_calls
 
-        calls = wave_calls(ls, chunks, positions, loop_ctl, output, depth)
+            calls = wave_calls(ls, chunks, positions, loop_ctl, output, depth)
+        else:
+            calls = ls.flight.step(chunks, positions, loop_ctl, output, depth)
+        ls.step_log.calls(calls)
         store_chunks(ls, chunks, output, depth)
         profile.end(rows=calls, own_rows=(ls.spec_drafts + 1) * int((~prefilling).sum()), prompt_tokens=sum(c["length"] for c in chunks), plans=ls.round_plans.made)
         return output, depth, calls
@@ -653,6 +700,7 @@ def relay_step(ls, embeddings, positions, loop_ctl):
                   and (SHRINK_EVERY < 2 or ls.shrink_steps % SHRINK_EVERY == 0))
     profile.mark("fill")
     prompt_tokens = sum(c["length"] for c in chunks)
+    groups = None       # the rows as co-read groups, once they are all in the same loop
 
     # Every step makes as many calls as the model has loops: a row that has exited goes through the later
     # calls too, with its output frozen, unless the step drops its exited rows (drop_exited_rows).
@@ -669,6 +717,9 @@ def relay_step(ls, embeddings, positions, loop_ctl):
                 assert (ls.spec_token[slot, passes] == input_batch.input_ids[own_rows[n_fresh:]]).all(), "a kept state of another token"
             n = n_all
             profile.mark("join")
+            if ls.block_passes is not None and not chunks and not ls.guests.tasks:
+                groups, may_shrink = join_groups(ls, req_of_row, index_in_req, tokens_per_req, table, seq_bound), False
+                profile.mark("group")
         ls.guests.poll()
         may_shrink = may_shrink and not ls.guests.tasks     # a step that has had a guest in any call stays as it is
         if may_shrink and call == shrink_after:
@@ -678,10 +729,28 @@ def relay_step(ls, embeddings, positions, loop_ctl):
             profile.mark("shrink")
             if n == 0:
                 break       # every row has exited
+        if groups is not None:
+            P, where, group_bound = groups
+            ls.block_passes.call(P, group_bound, ls.round_kind(call, first_exit)[0])
+            calls.append(P * (ls.spec_drafts + 1))
+            profile.mark("replay")
+            continue
         calls.append(masked_call(ls, n, seq_bound[:n], chunks, torch.full((n,), call, dtype=torch.int64),
                                  ls.round_kind(call, first_exit) if n else (0, False), mixed))
+        if READOUTS and n and not ls.spec_drafts:
+            s = ls.g_state
+            logits = model.compute_logits(torch.where(s["done"][:n].unsqueeze(-1), s["out"][:n], s["hidden"][:n]))
+            # Two tokens can have the same logit in bf16: the sampler takes the one argmax names, so that one comes first.
+            top = logits.float().scatter_add(1, logits.argmax(dim=-1, keepdim=True), torch.full((n, 1), 1e-4, device=device)).topk(5, dim=-1)
+            if call == 0:
+                ls.readouts.append(dict(requests=[input_batch.req_ids[r] for r in req_of_row], ids=[], logits=[]))
+            ls.readouts[-1]["ids"].append(top.indices.cpu().tolist())
+            ls.readouts[-1]["logits"].append(top.values.cpu().tolist())
+            ls.readouts[-1]["exit"] = s["exit_depth"][:n].cpu().tolist()      # after the last loop: where every row exited
 
-    if shrunk is not None:
+    if groups is not None:
+        output[own_rows], depth[own_rows] = ls.g_state["out"][where].to(output.dtype), ls.g_state["exit_depth"][where]
+    elif shrunk is not None:
         _, places, out, exit_depth, _ = shrunk
         if n:
             out[places], exit_depth[places] = ls.g_state["out"][:n], ls.g_state["exit_depth"][:n]
@@ -694,6 +763,7 @@ def relay_step(ls, embeddings, positions, loop_ctl):
         ls.spec_kept[input_batch.idx_mapping_np[:num_reqs]] = 0    # used up; draft_masked sets them again
     profile.mark("output")
     profile.end(rows=calls, own_rows=n_all, prompt_tokens=prompt_tokens, plans=ls.round_plans.made)
+    ls.step_log.calls(calls)
     return output, depth, calls
 
 
@@ -763,6 +833,7 @@ def draft_masked(ls, input_batch, num_sampled, last_sampled, num_computed, draft
         drafts[reqs_dev, j] = torch.where(active, tokens, -1).to(drafts.dtype)
         profile.mark("propose")
     ls.spec_kept[slot_np] = k
+    ls.step_log.calls(calls)
     profile.end(rows=calls, own_rows=n, prompt_tokens=0, plans=ls.round_plans.made)
     ls.log_loop_rows(calls, on_graphs=True, kind="draft_rows")
 
@@ -814,6 +885,14 @@ def relay_connect(worker, where, index, max_chunk_tokens, kv_slots=0, chunk_toke
         "max_model_len": int(runner.max_model_len),
         "has_step_shapes": ls.attn_args is not None,
     }
+
+
+def looped_readouts(worker):
+    from .loop_state import LoopedModelState
+
+    ls = LoopedModelState.current
+    out, ls.readouts = ls.readouts, []
+    return out
 
 
 def relay_stats(worker):

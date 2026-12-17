@@ -65,6 +65,11 @@ class LoopSelfSpeculatorConfig(SpeculatorConfig):
     def num_lookahead_tokens(self) -> int:
         # The draft passes write K/V for the K positions after the token just
         # sampled: vLLM must have reserved KV blocks for them.
+        from .flight import MODES, lookahead_of
+
+        options = self.spec_config.speculator_options or {}
+        if options.get("mode") in MODES:
+            return lookahead_of(options, self.num_speculative_tokens)
         return self.num_speculative_tokens
 
 
@@ -135,7 +140,7 @@ class LoopSelfSpeculator(BaseSpeculator):
             # here, only the rows and the KV reserved for them.
             drafts.fill_(-1)
             return drafts
-        if state.spec_wave:
+        if state.spec_wave or state.flight is not None:
             drafts.fill_(-1)        # the tokens are started inside the forward (wave.py); vLLM only gets the rows for them
             return drafts
         if state.masked:

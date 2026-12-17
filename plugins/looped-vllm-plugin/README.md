@@ -102,6 +102,9 @@ vLLM 0.35.0 不带这些模型：Ouro 的实现在 0.26.0 之后被移除，Hugi
 | [tests/moe/f32/](tests/moe/f32/)、[tests/moe/tuned_f32/](tests/moe/tuned_f32/)、[tests/moe/route_shim/](tests/moe/route_shim/) | MoE 两个模型 float32 下多卡对单卡的输出（`compare_f32.py`）；float32 起引擎要带的 MoE kernel 配置；记录和回放“每次选了哪些专家”的测试垫片（`route_check.py`，结果在 `f32/route/`） |
 | [tests/wavefront/refill/](tests/wavefront/refill/)、[tests/prefix_cache/two_turns/](tests/prefix_cache/two_turns/) | 跨轮次分块 prefill 和补位同开的输出；两轮对话下前缀缓存遇上提前退出的输出（脚本 [tests/check_prefix_cache_decode.py](tests/check_prefix_cache_decode.py)）。各有 `compare_all.py` |
 | [tests/final_reg/](tests/final_reg/) | 12/14 凌晨的最终回归：批不变模式下全部功能对原样路径的逐位比较，三种 attention 后端，外加补位配 `shared` 和 Huginn；`compare_all.py` |
+| [looped_vllm_plugin/relay_rounds.py](looped_vllm_plugin/relay_rounds.py)、[round_plans.py](looped_vllm_plugin/round_plans.py)、[wave.py](looped_vllm_plugin/wave.py)、[flight.py](looped_vllm_plugin/flight.py)、[coread.py](looped_vllm_plugin/coread.py)、[step_log.py](looped_vllm_plugin/step_log.py)、[step_profile.py](looped_vllm_plugin/step_profile.py) | 按轮执行的定形步（一次调用算一轮，退出在图里处理）和其上的六种自投机、共读组、逐步计数。见“按轮执行的定形步”一节 |
+| [looped_vllm_plugin/coop_rounds.py](looped_vllm_plugin/coop_rounds.py)、[fs_style.py](looped_vllm_plugin/fs_style.py) | 几个实例按轮接力长请求（`LOOPED_COOP=rounds`）；Flying Serving 式的对照（`LOOPED_FS`）。用法写在各文件开头 |
+| [tests/selfspec_modes/](tests/selfspec_modes/) | 上面六种自投机和“退出的行不读历史 KV”的逐位验收；FlashInfer 一个错误的最小复现 |
 | [bench/](bench/) | decode 计时、profiler、拟合脚本。为 0.34.0 写的，0.35.0 上只冒烟跑过 `bench_decode.py`（见末尾“计时脚本”一节） |
 
 ## Ouro 相对 vLLM 0.18.0 原文件改了什么
@@ -2298,6 +2301,66 @@ env $G LOOPED_EXIT_TRACE=trace.jsonl TRITON_F32_DEFAULT=ieee TRITON_CACHE_DIR=<�
 - 没包括的：TP=2（TP 把矩阵乘拆到两张卡上再求和，和单卡不会逐位相同，没有现成的逐位参照）；编译模式（按轮执行要求不编译）；MoE-Ouro、Loopie、Nanbeige（没有 looped 功能）。
 
 输出在 [tests/final_reg/](tests/final_reg/)，`python tests/final_reg/compare_all.py` 重算上表。重跑的命令和“FlashInfer 后端下的 looped 功能”一节末尾相同：前面加 `VLLM_BATCH_INVARIANT=1` 和一个单独的 `TRITON_CACHE_DIR`；float32 那一列把精度换成 `float32`、加 `TRITON_F32_DEFAULT=ieee`，KV 给 16 GiB（`"kv_cache_memory_bytes": 17179869184`；8,192 的 `max_model_len` 在 float32 下要 12.0 GiB）；批不变模式下 float32 很慢，一次交一条的一组要 2.5 分钟。
+
+## 按轮执行的定形步：退出的行不读历史 KV，和六种自投机（2026-12-17）
+
+**这一节说什么。** 开 `loop_relay` 加 `loop_exit_mode=masked` 时，一次调用只算一轮，所有行一起算，行数固定，所以能整步重放 CUDA 图，主机也不用等 GPU。代价是已经退出的行还留在 batch 里。这一节写两件事：退出的行怎么做到不读历史 KV；在这种步上能用的几种自投机。
+
+代码在 [relay_rounds.py](looped_vllm_plugin/relay_rounds.py)（一步怎么走）、[wave.py](looped_vllm_plugin/wave.py)（流水式）、[flight.py](looped_vllm_plugin/flight.py)（筛选、PackLoop、抄上文、两个候选）、[coread.py](looped_vllm_plugin/coread.py)（共读组）、[step_log.py](looped_vllm_plugin/step_log.py)（每步的遍数、行数、读了几份历史，`llm.collective_rpc("looped_log")` 取）。
+
+### 退出的行不读历史 KV（默认开）
+
+行数固定时，一行退出以后输出不再更新、也不写 KV，但 attention 照样把它那一轮的历史 KV 从显存读一遍。现在在图里按 GPU 上的退出标志把这一行的历史长度改成 1 个 token，形状不变，主机不用读回标志。
+
+- **输出不变。** 批不变模式下，开和关逐 token、逐个 log 概率相同。
+- **省多少**（Ouro-1.4B，RTX 6000 Ada，阈值 0.5，最少 2 轮，流水式 $T_d=2$）：和让退出的行照读相比，一遍少花的时间，8 条 × 2,048 是 14%，3 条 × 16,000 是 20%，1 条 × 512 是 1%。照读时，开着提前退出和不开一样慢。
+- **关掉**：`hf_overrides={"loop_skip_exited_kv": false}`。12/17 以前的默认就是关。
+- **和“挪走退出的行”（`loop_shrink_rows`）的关系**：挪行要主机先等 GPU 算完再读标志。两个可以同开，结果见下表。
+
+流水式 $T_d=2$，一遍的毫秒数（这个仓库的代码，GPU 7，12/17）：
+
+| | 16 × 512 | 32 × 512 | 48 × 512 | 16 × 2,048 | 8 × 4,096 |
+|---|---|---|---|---|---|
+| 只挪行（`loop_shrink_rows=16`，12/17 以前的用法） | 7.70 | 11.07 | 14.61 | 15.98 | 18.42 |
+| 挪行，退出的行也不读 | 7.65 | 11.03 | 14.51 | 15.94 | 15.20 |
+| **只是不读（现在的默认）** | 7.48 | 10.85 | 14.42 | 15.64 | 15.20 |
+
+### 六种自投机
+
+`speculative_config={"method": "loop_self", "num_speculative_tokens": K, "speculator_options": {...}}`，都要 `loop_relay`、`loop_kv_layout=folded`、`loop_exit_mode=masked` 和 `VLLM_KV_CACHE_LAYOUT=LBHNC`：
+
+| 做法 | `speculator_options` | `num_speculative_tokens` |
+|---|---|---|
+| 分块式 | `{"draft_loops": 1}`，可加 `"coread": true` | 一段的草稿数 |
+| 流水式 | `{"mode": "wave", "draft_loops": d}` | `4 / d - 1` |
+| 筛选 | `{"mode": "screen", "draft_loops": 1, "margin": 0.125}` | 3 |
+| PackLoop | `{"mode": "pack", "draft_loops": 1, "block": Q, "least": 1, "margin": 0.125, "copies": k, "coread": true}` | `2Q - 1` |
+| 抄上文 | `{"mode": "copy", "draft_loops": 1, "copies": k}`，可加 `"coread": true` | `4(k + 1) - 1` |
+| 两个候选 | `{"mode": "two", "draft_loops": 1}`，另要环境变量 `LOOPED_SCRATCH_BLOCKS` 不小于 `4 × max_num_seqs`，和 `enable_extensible_kv_cache=False` | 3 |
+
+- **单卡上总体最快的是 PackLoop，`block=4`、`copies=1`、`coread=true`。** 六类文本、23 种请求数和历史长度的组合上都比流水式 $T_d=2$ 快。完整对比在研究笔记 `自投机-papers/selfspec-comparison-results.md`，不在这个仓库。
+- **`coread`（共读组）**：同一条请求、同一轮的几行作为一条序列交给 attention，只读一次历史。一组 4 行以内时，分开交的重复读本来就由 L2 cache 供应，差别很小；请求多时快几个百分点，只有一条很长的请求时反而慢。
+- **FlashInfer 0.7.6 的一个错误**：一条序列有多个 query、历史又被切成几段时，只要有一段整个落在真实历史之后，结果就是错的。共读组因此不切历史。最小复现是 [flashinfer_split_history.py](tests/selfspec_modes/flashinfer_split_history.py)。
+- 只有贪心、不带结构化输出的请求会自己往下起草，其余请求每步一个 token。
+- 几个实例按轮接力长请求时（`LOOPED_COOP=rounds`），短请求只和分块式、流水式一起验过，`flight.py` 的四种没有验。
+
+### 验收
+
+```bash
+# 参照和几种做法（FlashAttention 2，批不变模式，10 条 prompt 共 640 个 token），再逐位比
+tests/selfspec_modes/run.sh <卡号> <输出目录> none wave2 wave2_keep block4d1 screen0.125 pack4csk1 copy2 two
+tests/selfspec_modes/check.py <输出目录> none wave2 wave2_keep block4d1 screen0.125 pack4csk1 copy2 two
+# 加 _mix 是四种退出设置混合，_fis 是 FlashInfer 批不变模式，_full 是不提前退出；名字的写法见 config.py
+```
+
+**12/17 的结果**（这个提交的代码，Ouro-1.4B）：
+
+| 比什么 | 结果 |
+|---|---|
+| 单卡，FlashAttention 2 批不变模式：不投机、流水式、分块式、筛选、PackLoop、抄上文、两个候选，退出的行不读 / 照读 / 加挪行，对不投机的参照 | 10 组全部 640 / 640 个 token、退出轮数、前 5 名 log 概率逐位相同；四种退出设置混合的 2 组也是 |
+| 单卡，FlashInfer（不开批不变，一次一条） | 只在前两名 log 概率相差不超过 0.12 的位置分叉，和不投机的批组成不同时一样 |
+| 两个实例按轮接力长请求（`LOOPED_COOP=rounds`，GPU 6、7，批不变模式），输出回本卡和跨卡接力两种 | 8 组对独立引擎全部逐位相同：长请求 128 / 128，短请求 512 / 512；两个负对照的输出都变了 |
+| TP=2（批不变模式），流水式，两种退出设置 | 和 12/15 还照读历史时的输出逐位相同，640 / 640 |
 
 ## 计时脚本
 

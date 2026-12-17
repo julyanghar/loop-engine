@@ -70,3 +70,16 @@ def register():
     from .fs_style import install as install_fs_style
 
     install_fs_style()
+    # llm.collective_rpc("looped_log"): rows, loops and K/V reads of every step since the last call (see step_log.py).
+    from vllm.v1.worker.gpu_worker import Worker
+
+    from .step_log import looped_log
+
+    Worker.looped_log = looped_log
+    from .relay_rounds import looped_readouts
+
+    Worker.looped_readouts = looped_readouts
+    # LOOPED_SCRATCH_BLOCKS=<N>: KV blocks the scheduler does not know of, for the two-candidate mode (see flight.Two).
+    from .flight import install_scratch_blocks
+
+    install_scratch_blocks()

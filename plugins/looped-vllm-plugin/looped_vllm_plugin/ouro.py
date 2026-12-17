@@ -87,9 +87,13 @@ class LoopExitState:
         # exited tokens from the batch instead of substituting their K/V).
         self.done = done
         self.kv: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * num_layers
-        # Write slots of later loops that get this loop's K/V of the first later_rows rows too (loop_run_masked).
+        # Write slots that get this loop's K/V of the first rows too, as many as a tensor has slots: those of later loops
+        # (loop_run_masked), and the copies of a history that several candidates share (flight.py).
         self.later_slots: list[torch.Tensor] = []
-        self.later_rows = 0
+        # Rows in co-read groups (coread.py): (first row, row behind the last, attention metadata) of every part of the
+        # batch, and the write slots of all rows. Empty: the metadata is in the forward context, as vLLM has it.
+        self.pieces: list[tuple] = []
+        self.slots = None
 
 
 class FoldedAttention(Attention):
@@ -319,11 +323,20 @@ class OuroAttention(nn.Module):
         attn = self.attn[self.kv_module_of_loop[current_ut]]
         if exit_state is not None:
             for slots in exit_state.later_slots:
-                n = exit_state.later_rows
+                n = slots.shape[0]          # these slots are for the first n rows
                 attn.impl.do_kv_cache_update(
                     attn, k[:n].view(-1, attn.num_kv_heads, attn.head_size), v[:n].view(-1, attn.num_kv_heads, attn.head_size_v), attn.kv_cache, slots
                 )
-        attn_output = attn(q, k, v)
+        if exit_state is not None and exit_state.pieces:
+            key, value = k.view(-1, attn.num_kv_heads, attn.head_size), v.view(-1, attn.num_kv_heads, attn.head_size_v)
+            attn.impl.do_kv_cache_update(attn, key, value, attn.kv_cache, exit_state.slots)
+            query = q.view(-1, attn.num_heads, attn.head_size)
+            attn_output = torch.empty_like(query)
+            for start, stop, metadata in exit_state.pieces:
+                attn.impl.forward(attn, query[start:stop], key[start:stop], value[start:stop], attn.kv_cache, metadata, attn_output[start:stop])
+            attn_output = attn_output.view(-1, attn.num_heads * attn.head_size_v)
+        else:
+            attn_output = attn(q, k, v)
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -741,6 +754,9 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
         # hf_overrides {"loop_shrink_rows": N, "loop_shrink_after": k} (with loop_exit_mode=masked): in a step
         # with at least N own decode rows and nothing else in it, the host reads the exit flags once, after
         # loop k, and only the rows that go on run the remaining loops. 0: never (exited rows stay in the batch).
+        # hf_overrides {"loop_skip_exited_kv": false}: a row that has exited goes on reading its K/V history in the calls it
+        # stays in the batch for (the default until 2026-12-17). See LoopedModelState.skip_exited.
+        self.loop_skip_exited_kv = bool(getattr(config, "loop_skip_exited_kv", self.loop_masked))
         self.loop_shrink_rows = int(getattr(config, "loop_shrink_rows", 0))
         self.loop_shrink_after = int(getattr(config, "loop_shrink_after", 3))
         if self.loop_shrink_rows and not (self.loop_masked and 1 <= self.loop_shrink_after < getattr(config, "total_ut_steps", 4)):
@@ -871,7 +887,7 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
         state["depth"][:n].copy_(loops_done)
         state["hidden"][:n].copy_(hidden)
 
-    def loop_run_masked(self, n, hidden, state, positions, ctl, later_slots):
+    def loop_run_masked(self, n, hidden, state, positions, ctl, later_slots, pieces=(), slots=None):
         """One loop for all rows of `hidden`, with the exits applied inside the call. The first n rows are the
         unit's own one-token rows (first n rows of the buffers in `state`); rows behind them (prompt chunks,
         guests) never exit. A row that exited in an earlier call stays in the batch with its output frozen.
@@ -883,7 +899,8 @@ class OuroForCausalLM(nn.Module, SupportsLoRA):
         gives it PAD_SLOT_ID). Nothing is copied aside and nothing is read back by the host."""
         model = self.model
         recorder = LoopExitState(None, len(model.layers))
-        recorder.later_slots, recorder.later_rows = later_slots, n
+        recorder.later_slots = later_slots
+        recorder.pieces, recorder.slots = pieces, slots      # rows in co-read groups: see coread.py
         residual = None
         for layer in model.layers[model.start_layer : model.end_layer]:
             hidden, residual = layer(positions, hidden, 0, residual, recorder)
